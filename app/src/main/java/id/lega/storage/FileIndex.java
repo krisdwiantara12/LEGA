@@ -16,6 +16,8 @@ import java.util.Objects;
 import java.util.function.IntConsumer;
 
 final class FileIndex {
+    static final int SRC_WHATSAPP = 1, SRC_WHATSAPP_SENT = 2, SRC_TELEGRAM = 4, SRC_SCREENSHOT = 8, SRC_SCREENREC = 16;
+
     final Path root;
     final List<Entry> entries = new ArrayList<>();
     final List<Path> emptyDirs = new ArrayList<>();
@@ -26,6 +28,9 @@ final class FileIndex {
         final String name, relative, folder, kind;
         final long bytes, modified;
         final Object fileKey;
+        final int sources;
+        // Entries stay in the list after removal so ids held by the UI remain valid.
+        volatile boolean removed;
 
         Entry(Path root, Path path, BasicFileAttributes attributes) {
             this.path = path;
@@ -37,6 +42,7 @@ final class FileIndex {
             bytes = attributes.size();
             modified = attributes.lastModifiedTime().toMillis();
             fileKey = attributes.fileKey();
+            sources = sources(relative.toLowerCase(Locale.ROOT), kind);
         }
     }
 
@@ -93,8 +99,9 @@ final class FileIndex {
 
     boolean deleteUnchanged(Entry e) {
         try {
-            if (!unchanged(e)) return false;
+            if (e.removed || !unchanged(e)) return false;
             Files.delete(e.path);
+            e.removed = true;
             return true;
         } catch (IOException | SecurityException error) {
             return false;
@@ -109,6 +116,7 @@ final class FileIndex {
                 if (stream.iterator().hasNext()) return false;
             }
             Files.delete(dir);
+            emptyDirs.remove(dir);
             return true;
         } catch (IOException | SecurityException error) {
             return false;
@@ -122,12 +130,30 @@ final class FileIndex {
                 && current.lastModifiedTime().toMillis() == e.modified && Objects.equals(e.fileKey, current.fileKey());
     }
 
+    static int sources(String relativeLower, String kind) {
+        String p = "/" + relativeLower;
+        int bits = 0;
+        if (p.contains("/whatsapp/media/") || p.contains("/whatsapp business/media/")) {
+            bits |= SRC_WHATSAPP;
+            if (p.contains("/sent/")) bits |= SRC_WHATSAPP_SENT;
+        }
+        if (p.contains("/org.telegram.messenger/") || p.contains("/org.thunderdog.challegram/")
+                || p.startsWith("/telegram/") || p.contains("/download/telegram/")) {
+            bits |= SRC_TELEGRAM;
+        }
+        if (kind.equals("photo") && p.contains("/screenshots/")) bits |= SRC_SCREENSHOT;
+        if (kind.equals("video") && (p.contains("/screenrecordings/") || p.contains("/screen recordings/")
+                || p.contains("/screenrecorder/") || p.contains("/screenrecord/"))) {
+            bits |= SRC_SCREENREC;
+        }
+        return bits;
+    }
+
     static boolean isTempJunk(Entry e) {
         if (e.bytes == 0) return true;
         String lower = e.name.toLowerCase(Locale.ROOT);
         if (lower.equals("thumbs.db") || lower.equals("desktop.ini")) return true;
-        String ext = extension(lower);
-        switch (ext) {
+        switch (extension(lower)) {
             case "tmp": case "temp": case "bak": case "old":
             case "part": case "crdownload": case "chk": case "exo":
             case "log":
@@ -143,8 +169,7 @@ final class FileIndex {
     }
 
     static String category(String name) {
-        String ext = extension(name);
-        switch (ext) {
+        switch (extension(name)) {
             case "apk": return "apk";
             case "mp4": case "mkv": case "mov": case "avi": case "webm": case "3gp": case "m4v":
             case "flv": case "wmv": case "ts": case "mpeg": case "mpg": case "vob":

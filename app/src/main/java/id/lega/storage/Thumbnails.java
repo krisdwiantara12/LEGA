@@ -30,6 +30,7 @@ final class Thumbnails {
         if (requestedRevision != revision || id < 0 || id >= index.entries.size()
                 || signal.isCanceled() || !Environment.isExternalStorageManager()) return null;
         FileIndex.Entry file = index.entries.get(id);
+        if (file.removed) return null;
         boolean photo = file.kind.equals("photo");
         if (!photo && !file.kind.equals("video")) return null;
         try {

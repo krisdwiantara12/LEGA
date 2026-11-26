@@ -3,8 +3,12 @@ package id.lega.storage;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -45,7 +49,7 @@ import static id.lega.storage.DeviceData.json;
 
 public class MainActivity extends Activity implements PreviewSession.SyncListener {
     private static final String ORIGIN = "https://lega.invalid/";
-    private static final int FILE_ACCESS = 41, APP_ACCESS = 42, APP_DETAIL = 43, INSTALL_ACCESS = 44;
+    private static final int FILE_ACCESS = 41, APP_ACCESS = 42, APP_DETAIL = 43, INSTALL_ACCESS = 44, NOTIF_ACCESS = 45;
 
     private final ExecutorService files = Executors.newSingleThreadExecutor();
     private final ExecutorService applications = Executors.newSingleThreadExecutor();
@@ -56,6 +60,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
     private DuplicateFinder duplicates = new DuplicateFinder();
     private final AppIcons appIcons = new AppIcons();
     private UpdateManager updater;
+    private Quarantine quarantine;
     private WebView web;
     private FileIndex index;
     private volatile Thumbnails thumbnails;
@@ -67,6 +72,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         updater = new UpdateManager(this);
+        quarantine = new Quarantine(this);
         hadAccess = Environment.isExternalStorageManager();
         applyNativeTheme(currentTheme());
 
@@ -118,9 +124,10 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
             Collections.singletonMap("Cache-Control", "no-store"), new ByteArrayInputStream(new byte[0]));
     }
 
+    private SharedPreferences prefs() { return getSharedPreferences("local", MODE_PRIVATE); }
+
     private String currentTheme() {
-        String t = getSharedPreferences("local", MODE_PRIVATE).getString("theme", "light");
-        return "dark".equals(t) ? "dark" : "light";
+        return "dark".equals(prefs().getString("theme", "light")) ? "dark" : "light";
     }
 
     private void applyNativeTheme(String theme) {
@@ -140,6 +147,19 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
         decor.setSystemUiVisibility(flags);
     }
 
+    private JSONObject prefsJson() {
+        SharedPreferences p = prefs();
+        return json(
+            "theme", currentTheme(),
+            "lang", Lang.code(this),
+            "langSetting", p.getString("lang", "auto"),
+            "quarantineMode", p.getBoolean("quarantineMode", true),
+            "autoCheckUpdate", p.getBoolean("autoCheckUpdate", true),
+            "lowSpaceAlert", p.getBoolean("lowSpaceAlert", false),
+            "notificationsAllowed", LowSpaceJob.notificationsAllowed(this)
+        );
+    }
+
     private final class Bridge {
         @JavascriptInterface public void send(String command, String payload) {
             try {
@@ -154,23 +174,66 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
             case "init":
                 ready = true;
                 device();
+                event("prefs", prefsJson());
                 event("theme", json("theme", currentTheme()));
                 event("history", history());
                 event("updateConfig", updater.configJson());
+                files.execute(() -> {
+                    if (Environment.isExternalStorageManager()) quarantine.purgeExpired();
+                    event("quarantine", quarantine.listJson());
+                });
+                loadApps(true);
+                if (updater.shouldAutoCheck()) {
+                    network.execute(() -> updater.checkUpdate(true, this::event));
+                }
+                if (prefs().getBoolean("lowSpaceAlert", false)) {
+                    LowSpaceJob.schedule(this, true);
+                    LowSpaceJob.check(this);
+                }
                 break;
             case "setTheme": {
                 String next = "dark".equals(options.optString("theme")) ? "dark" : "light";
-                getSharedPreferences("local", MODE_PRIVATE).edit().putString("theme", next).apply();
+                prefs().edit().putString("theme", next).apply();
                 applyNativeTheme(next);
                 event("theme", json("theme", next));
+                event("prefs", prefsJson());
+                break;
+            }
+            case "setPrefs": {
+                SharedPreferences.Editor ed = prefs().edit();
+                if (options.has("lang")) {
+                    String l = options.optString("lang", "auto");
+                    if ("id".equals(l) || "en".equals(l)) ed.putString("lang", l);
+                    else ed.remove("lang");
+                }
+                if (options.has("quarantineMode")) ed.putBoolean("quarantineMode", options.optBoolean("quarantineMode", true));
+                if (options.has("autoCheckUpdate")) ed.putBoolean("autoCheckUpdate", options.optBoolean("autoCheckUpdate", true));
+                if (options.has("lowSpaceAlert")) {
+                    boolean alert = options.optBoolean("lowSpaceAlert", false);
+                    ed.putBoolean("lowSpaceAlert", alert);
+                    ed.apply();
+                    LowSpaceJob.schedule(this, alert);
+                    if (alert && Build.VERSION.SDK_INT >= 33 && !LowSpaceJob.notificationsAllowed(this)) {
+                        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, NOTIF_ACCESS);
+                    } else if (alert) {
+                        LowSpaceJob.check(this);
+                    }
+                } else {
+                    ed.apply();
+                }
+                event("prefs", prefsJson());
                 break;
             }
             case "scan":
                 if (busy) return;
                 if (Environment.isExternalStorageManager()) scan();
-                else new AlertDialog.Builder(this).setTitle("Izinkan pemindaian berkas?")
-                    .setMessage("Lega perlu akses semua file untuk mencari berkas besar dan installer APK di penyimpanan bersama. Anda memilih sendiri berkas yang akan dihapus.")
-                    .setNegativeButton("Batal", null).setPositiveButton("Buka pengaturan", (d, w) ->
+                else new AlertDialog.Builder(this)
+                    .setTitle(Lang.t(this, "Izinkan pemindaian berkas?", "Allow file scanning?"))
+                    .setMessage(Lang.t(this,
+                        "Lega perlu akses semua file untuk mencari berkas besar dan installer APK di penyimpanan bersama. Anda memilih sendiri berkas yang akan dihapus.",
+                        "Lega needs all-files access to find large files and APK installers in shared storage. You always choose what to remove."))
+                    .setNegativeButton(Lang.t(this, "Batal", "Cancel"), null)
+                    .setPositiveButton(Lang.t(this, "Buka pengaturan", "Open settings"), (d, w) ->
                         settings(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                             Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION, FILE_ACCESS)).show();
                 break;
@@ -185,9 +248,21 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                     event("page", DeviceData.filePage(index, revision, options, protectedPaths(), duplicates, matched));
                 });
                 break;
-            case "preview": case "protect": case "share":
+            case "selectVisible":
+                files.execute(() -> {
+                    int version = options.optInt("revision", -1);
+                    if (index == null || version != revision) {
+                        message(Lang.t(this, "Pindai ulang berkas terlebih dahulu.", "Scan files first."));
+                        return;
+                    }
+                    List<Integer> matched = DeviceData.queryMatchingIds(index, options, protectedPaths(), duplicates);
+                    lastMatchedIds = matched;
+                    event("bulkSelected", DeviceData.selectVisibleBatch(index, revision, matched, protectedPaths(), duplicates));
+                });
+                break;
+            case "preview": case "protect": case "share": case "copyPath":
                 if (!busy) fileAction(command, options);
-                else message("Tunggu hingga proses berkas selesai.");
+                else message(Lang.t(this, "Tunggu hingga proses berkas selesai.", "Wait for the current file operation to finish."));
                 break;
             case "duplicates": if (!busy) findDuplicates(options); break;
             case "cancelDuplicates":
@@ -198,7 +273,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 files.execute(() -> {
                     int version = options.optInt("revision", -1);
                     if (index == null || version != revision) {
-                        message("Pindai ulang berkas terlebih dahulu.");
+                        message(Lang.t(this, "Pindai ulang berkas terlebih dahulu.", "Scan files first."));
                         return;
                     }
                     String policy = options.optString("policy", "newest");
@@ -209,7 +284,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 files.execute(() -> {
                     int version = options.optInt("revision", -1);
                     if (index == null || version != revision) {
-                        message("Pindai berkas terlebih dahulu.");
+                        message(Lang.t(this, "Pindai berkas terlebih dahulu.", "Scan files first."));
                         return;
                     }
                     event("emptyDirs", json("revision", revision, "total", index.emptyDirs.size(),
@@ -218,9 +293,67 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 break;
             case "removeEmptyDirs":
                 if (!busy && Environment.isExternalStorageManager()) confirmRemoveEmptyDirs(options);
-                else message("Pindai ulang dan periksa izin penyimpanan.");
+                else message(Lang.t(this, "Pindai ulang dan periksa izin penyimpanan.", "Rescan and check storage permission."));
                 break;
-            case "apps": loadApps(); break;
+            case "quarantineList":
+                files.execute(() -> {
+                    if (Environment.isExternalStorageManager()) quarantine.purgeExpired();
+                    event("quarantine", quarantine.listJson());
+                });
+                break;
+            case "restoreQuarantine":
+                files.execute(() -> {
+                    if (!Environment.isExternalStorageManager()) {
+                        message(Lang.t(this, "Izin akses semua file belum aktif.", "All-files access is required."));
+                        return;
+                    }
+                    String restoredPath = quarantine.restore(options.optString("key"));
+                    if (restoredPath != null) {
+                        MediaScannerConnection.scanFile(this, new String[]{restoredPath}, null, null);
+                        message(Lang.t(this, "Berkas dipulihkan. Ketuk Pindai ulang bila ingin melihatnya di daftar.",
+                            "File restored. Tap Rescan to refresh the file list."));
+                    } else {
+                        message(Lang.t(this, "Berkas karantina tidak ditemukan.", "Quarantined item was not found."));
+                    }
+                    event("quarantine", quarantine.listJson());
+                    device();
+                });
+                break;
+            case "restoreAllQuarantine":
+                files.execute(() -> {
+                    if (!Environment.isExternalStorageManager()) return;
+                    List<String> restored = quarantine.restoreAll();
+                    if (!restored.isEmpty()) {
+                        MediaScannerConnection.scanFile(this, restored.toArray(new String[0]), null, null);
+                        message(Lang.t(this, restored.size() + " berkas dipulihkan.", restored.size() + " files restored."));
+                    }
+                    event("quarantine", quarantine.listJson());
+                    device();
+                });
+                break;
+            case "purgeQuarantine":
+                files.execute(() -> {
+                    if (!Environment.isExternalStorageManager()) return;
+                    quarantine.purge(options.optString("key"));
+                    event("quarantine", quarantine.listJson());
+                    device();
+                });
+                break;
+            case "purgeAllQuarantine":
+                if (!Environment.isExternalStorageManager()) break;
+                new AlertDialog.Builder(this)
+                    .setTitle(Lang.t(this, "Kosongkan semua karantina?", "Empty entire quarantine?"))
+                    .setMessage(Lang.t(this, "Semua berkas di karantina akan dihapus permanen.",
+                        "All quarantined files will be permanently deleted."))
+                    .setNegativeButton(Lang.t(this, "Batal", "Cancel"), null)
+                    .setPositiveButton(Lang.t(this, "Hapus permanen", "Delete permanently"), (d, w) -> files.execute(() -> {
+                        quarantine.purgeAll();
+                        event("quarantine", quarantine.listJson());
+                        device();
+                        message(Lang.t(this, "Karantina dikosongkan.", "Quarantine emptied."));
+                    })).show();
+                break;
+            case "apps": loadApps(false); break;
             case "usage":
                 settings(Settings.ACTION_USAGE_ACCESS_SETTINGS, Settings.ACTION_USAGE_ACCESS_SETTINGS, APP_ACCESS);
                 break;
@@ -230,18 +363,20 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                     if (getPackageManager().getLaunchIntentForPackage(pkg) != null)
                         startActivityForResult(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.fromParts("package", pkg, null)), APP_DETAIL);
-                    else message("Aplikasi sudah berubah. Muat ulang daftar.");
-                } catch (ActivityNotFoundException e) { message("Pengaturan aplikasi tidak tersedia."); }
+                    else message(Lang.t(this, "Aplikasi sudah berubah. Muat ulang daftar.", "App list changed. Reload list."));
+                } catch (ActivityNotFoundException e) {
+                    message(Lang.t(this, "Pengaturan aplikasi tidak tersedia.", "App settings unavailable."));
+                }
                 break;
             case "remove":
                 if (!busy && Environment.isExternalStorageManager()) prepareRemoval(options);
-                else message("Pindai ulang dan periksa izin penyimpanan.");
+                else message(Lang.t(this, "Pindai ulang dan periksa izin penyimpanan.", "Rescan and check storage permission."));
                 break;
             case "exportHistory":
                 exportHistory();
                 break;
             case "checkUpdate":
-                network.execute(() -> updater.checkUpdate(this::event));
+                network.execute(() -> updater.checkUpdate(false, this::event));
                 break;
             case "downloadUpdate": {
                 String url = options.optString("apkUrl");
@@ -265,20 +400,20 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 String branch = options.optString("branch", "main");
                 if (updater.saveRepoConfig(repo, branch)) {
                     event("updateConfig", updater.configJson());
-                    message(repo.trim().isEmpty() ? "Pengaturan repositori dikembalikan ke bawaan." : "Repositori GitHub disimpan.");
+                    message(repo.trim().isEmpty()
+                        ? Lang.t(this, "Pengaturan repositori dikembalikan ke bawaan.", "Repository reset to default.")
+                        : Lang.t(this, "Repositori GitHub disimpan.", "GitHub repository saved."));
                 } else {
-                    message("Format harus username/nama-repo, contoh: kris/Lega");
+                    message(Lang.t(this, "Format harus username/nama-repo, contoh: krisdwiantara12/LEGA",
+                        "Format must be owner/repo, e.g. krisdwiantara12/LEGA"));
                 }
                 break;
             }
             case "openUrl": {
                 String target = options.optString("url", "");
                 if (UpdateManager.isAllowedGitHubUrl(target)) {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(target)));
-                    } catch (ActivityNotFoundException e) {
-                        message("Browser tidak tersedia.");
-                    }
+                    try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(target))); }
+                    catch (ActivityNotFoundException e) { message(Lang.t(this, "Browser tidak tersedia.", "Browser unavailable.")); }
                 }
                 break;
             }
@@ -287,20 +422,34 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
         }
     }
 
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == NOTIF_ACCESS && ready) {
+            event("prefs", prefsJson());
+            if (prefs().getBoolean("lowSpaceAlert", false) && LowSpaceJob.notificationsAllowed(this)) {
+                LowSpaceJob.check(this);
+            }
+        }
+    }
+
     private void promptInstallPermission() {
         if (closed || isFinishing()) return;
         new AlertDialog.Builder(this)
-            .setTitle("Izinkan pemasangan pembaruan?")
-            .setMessage("Android memerlukan izin pemasangan dari sumber ini agar Lega dapat memasang APK pembaruan.")
-            .setNegativeButton("Batal", (d, w) -> event("updateStatus", json("state", "cancelled", "message", "Pemasangan pembaruan dibatalkan.")))
-            .setPositiveButton("Buka pengaturan", (d, w) -> {
+            .setTitle(Lang.t(this, "Izinkan pemasangan pembaruan?", "Allow update installation?"))
+            .setMessage(Lang.t(this,
+                "Android memerlukan izin pemasangan dari sumber ini agar Lega dapat memasang APK pembaruan.",
+                "Android needs install-unknown-apps permission so Lega can install the update APK."))
+            .setNegativeButton(Lang.t(this, "Batal", "Cancel"),
+                (d, w) -> event("updateStatus", json("state", "cancelled",
+                    "message", Lang.t(this, "Pemasangan pembaruan dibatalkan.", "Update installation cancelled."))))
+            .setPositiveButton(Lang.t(this, "Buka pengaturan", "Open settings"), (d, w) -> {
                 waitingInstallPermission = true;
                 try {
                     startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.fromParts("package", getPackageName(), null)), INSTALL_ACCESS);
                 } catch (ActivityNotFoundException e) {
                     waitingInstallPermission = false;
-                    message("Menu izin sumber tidak dikenal tidak tersedia.");
+                    message(Lang.t(this, "Menu izin sumber tidak dikenal tidak tersedia.", "Install permission settings unavailable."));
                 }
             }).show();
     }
@@ -311,14 +460,17 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
         if (install == null) return;
         try {
             startActivity(install);
-            event("updateStatus", json("state", "installing", "message", "Pemasang Android dibuka. Ikuti konfirmasi di layar untuk memperbarui."));
+            event("updateStatus", json("state", "installing",
+                "message", Lang.t(this, "Pemasang Android dibuka. Ikuti konfirmasi di layar untuk memperbarui.",
+                    "Android package installer opened. Follow the prompt to update.")));
         } catch (ActivityNotFoundException | SecurityException e) {
-            event("updateStatus", json("state", "error", "message", "Gagal membuka pemasang paket Android."));
+            event("updateStatus", json("state", "error",
+                "message", Lang.t(this, "Gagal membuka pemasang paket Android.", "Could not open Android package installer.")));
         }
     }
 
     private Set<String> protectedPaths() {
-        return getSharedPreferences("local", MODE_PRIVATE).getStringSet("protectedPaths", Collections.emptySet());
+        return prefs().getStringSet("protectedPaths", Collections.emptySet());
     }
 
     private void fileAction(String command, JSONObject options) {
@@ -328,18 +480,27 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 if (!Environment.isExternalStorageManager() || index == null || revision != options.optInt("revision", -1)
                         || id < 0 || id >= index.entries.size()) throw new IOException();
                 FileIndex.Entry f = index.entries.get(id);
-                if (!index.unchanged(f)) throw new IOException();
+                if (f.removed || !index.unchanged(f)) throw new IOException();
 
                 if (command.equals("protect")) {
                     Set<String> paths = new HashSet<>(protectedPaths());
                     boolean locked = options.optBoolean("locked");
                     if (locked) paths.add(f.relative); else paths.remove(f.relative);
-                    if (!getSharedPreferences("local", MODE_PRIVATE).edit().putStringSet("protectedPaths", paths).commit()) {
-                        message("Perubahan perlindungan gagal disimpan.");
+                    if (!prefs().edit().putStringSet("protectedPaths", paths).commit()) {
+                        message(Lang.t(this, "Perubahan perlindungan gagal disimpan.", "Could not save protection change."));
                         return;
                     }
                     PreviewSession.updateProtected(revision, paths);
                     event("protected", json("revision", revision, "id", id, "locked", locked));
+                } else if (command.equals("copyPath")) {
+                    String absolute = f.path.toString();
+                    runOnUiThread(() -> {
+                        ClipboardManager cm = getSystemService(ClipboardManager.class);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("path", absolute));
+                            message(Lang.t(this, "Lokasi berkas disalin.", "File path copied."));
+                        }
+                    });
                 } else if (command.equals("share")) {
                     Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".preview", f.path.toFile());
                     String ext = FileIndex.extension(f.name);
@@ -350,8 +511,10 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     runOnUiThread(() -> {
                         if (!closed && !isFinishing()) {
-                            try { startActivity(Intent.createChooser(send, "Bagikan berkas")); }
-                            catch (ActivityNotFoundException e) { message("Aplikasi berbagi tidak tersedia."); }
+                            try { startActivity(Intent.createChooser(send, Lang.t(this, "Bagikan berkas", "Share file"))); }
+                            catch (ActivityNotFoundException e) {
+                                message(Lang.t(this, "Aplikasi berbagi tidak tersedia.", "No sharing app available."));
+                            }
                         }
                     });
                 } else {
@@ -371,7 +534,8 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                     runOnUiThread(() -> { if (!closed && !isFinishing()) startActivity(intent); });
                 }
             } catch (IOException | SecurityException | IllegalArgumentException error) {
-                message("Berkas berubah atau tidak dapat diakses. Pindai ulang.");
+                message(Lang.t(this, "Berkas berubah atau tidak dapat diakses. Pindai ulang.",
+                    "File changed or inaccessible. Rescan."));
             }
         });
     }
@@ -397,7 +561,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
         FileIndex.Entry f = index.entries.get(id);
         Set<String> paths = new HashSet<>(protectedPaths());
         if (locked) paths.add(f.relative); else paths.remove(f.relative);
-        getSharedPreferences("local", MODE_PRIVATE).edit().putStringSet("protectedPaths", paths).apply();
+        prefs().edit().putStringSet("protectedPaths", paths).apply();
         event("protected", json("revision", rev, "id", id, "locked", locked));
     }
 
@@ -415,7 +579,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
             FileIndex snapshot = index;
             if (snapshot == null || version != revision || !Environment.isExternalStorageManager()) {
                 event("dupCancelled", json());
-                message("Pindai berkas kembali untuk mencari duplikat.");
+                message(Lang.t(this, "Pindai berkas kembali untuk mencari duplikat.", "Scan files again to find duplicates."));
                 return;
             }
             event("dupWorking", json("count", 0, "revision", version));
@@ -435,7 +599,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 } catch (RuntimeException e) {
                     if (generation == hashGeneration.get()) {
                         event("dupCancelled", json());
-                        message("Pemeriksaan duplikat terhenti. Coba lagi.");
+                        message(Lang.t(this, "Pemeriksaan duplikat terhenti. Coba lagi.", "Duplicate check stopped. Try again."));
                     }
                 }
             });
@@ -443,8 +607,11 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
     }
 
     private void device() {
+        JSONObject cap = DeviceData.capacity();
+        long free = cap.optLong("free"), total = cap.optLong("total");
         event("device", json(
-            "capacity", DeviceData.capacity(),
+            "capacity", cap,
+            "lowSpace", LowSpaceJob.isLow(free, total),
             "model", Build.MODEL,
             "androidVersion", Build.VERSION.RELEASE,
             "sdkInt", Build.VERSION.SDK_INT,
@@ -468,7 +635,9 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
             startActivityForResult(new Intent(individual, Uri.fromParts("package", getPackageName(), null)), code);
         } catch (ActivityNotFoundException | SecurityException first) {
             try { startActivityForResult(new Intent(general), code); }
-            catch (ActivityNotFoundException | SecurityException second) { message("Menu izin ini tidak tersedia di perangkat."); }
+            catch (ActivityNotFoundException | SecurityException second) {
+                message(Lang.t(this, "Menu izin ini tidak tersedia di perangkat.", "This permission screen is unavailable."));
+            }
         }
     }
 
@@ -476,9 +645,11 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
         super.onActivityResult(code, result, data);
         if (code == FILE_ACCESS) {
             if (Environment.isExternalStorageManager()) scan();
-            else message("Akses berkas belum diberikan. Anda tetap bisa melihat aplikasi terpasang.");
+            else message(Lang.t(this, "Akses berkas belum diberikan. Anda tetap bisa melihat aplikasi terpasang.",
+                "File access was not granted. You can still inspect installed apps."));
         } else if (code == APP_ACCESS || code == APP_DETAIL) {
-            loadApps();
+            loadApps(false);
+            if (ready) device();
         } else if (code == INSTALL_ACCESS) {
             waitingInstallPermission = false;
             if (getPackageManager().canRequestPackageInstalls() && updater.hasPendingApk()) {
@@ -502,7 +673,10 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
             });
         }
         hadAccess = access;
-        if (ready) device();
+        if (ready) {
+            device();
+            event("prefs", prefsJson());
+        }
         if (waitingInstallPermission && getPackageManager().canRequestPackageInstalls() && updater.hasPendingApk()) {
             waitingInstallPermission = false;
             launchPendingInstaller();
@@ -517,6 +691,7 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
         event("scanning", json("count", 0));
         files.execute(() -> {
             try {
+                quarantine.purgeExpired();
                 FileIndex next = FileIndex.scan(Environment.getExternalStorageDirectory().toPath(),
                     n -> event("scanning", json("count", n)));
                 index = next;
@@ -524,28 +699,30 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 lastMatchedIds = Collections.emptyList();
                 thumbnails = new Thumbnails(next, ++revision);
                 event("summary", DeviceData.summary(next, revision, protectedPaths()));
+                event("quarantine", quarantine.listJson());
             } catch (IOException | RuntimeException e) {
                 index = null;
                 revision++;
                 event("reset", json());
-                message("Pemindaian terhenti. Periksa akses penyimpanan lalu coba lagi.");
+                message(Lang.t(this, "Pemindaian terhenti. Periksa akses penyimpanan lalu coba lagi.",
+                    "Scan stopped. Check storage access and try again."));
             } finally {
                 runOnUiThread(() -> { if (!closed) { busy = false; device(); } });
             }
         });
     }
 
-    private void loadApps() {
+    private void loadApps(boolean silent) {
         if (appBusy) { pendingAppRefresh = true; return; }
         appBusy = true;
-        event("loadingApps", json());
+        if (!silent) event("loadingApps", json());
         applications.execute(() -> {
             try { event("apps", DeviceData.apps(this)); }
-            catch (RuntimeException e) { event("appsError", json()); }
+            catch (RuntimeException e) { if (!silent) event("appsError", json()); }
             finally {
                 runOnUiThread(() -> {
                     appBusy = false;
-                    if (pendingAppRefresh && !closed) { pendingAppRefresh = false; loadApps(); }
+                    if (pendingAppRefresh && !closed) { pendingAppRefresh = false; loadApps(false); }
                 });
             }
         });
@@ -555,17 +732,20 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
         int version = options.optInt("revision", -1);
         files.execute(() -> {
             if (index == null || version != revision || index.emptyDirs.isEmpty()) {
-                message("Tidak ada folder kosong untuk dihapus.");
+                message(Lang.t(this, "Tidak ada folder kosong untuk dihapus.", "No empty folders to delete."));
                 return;
             }
             List<Path> targets = new ArrayList<>(index.emptyDirs);
             runOnUiThread(() -> {
                 if (closed || isFinishing()) return;
                 new AlertDialog.Builder(this)
-                    .setTitle("Hapus " + targets.size() + " folder kosong?")
-                    .setMessage("Hanya folder yang benar-benar kosong (tanpa berkas tersembunyi) yang akan dihapus.")
-                    .setNegativeButton("Batal", null)
-                    .setPositiveButton("Hapus folder kosong", (d, w) -> executeRemoveEmptyDirs(targets))
+                    .setTitle(Lang.t(this, "Hapus " + targets.size() + " folder kosong?",
+                        "Delete " + targets.size() + " empty folders?"))
+                    .setMessage(Lang.t(this, "Hanya folder yang benar-benar kosong (tanpa berkas tersembunyi) yang akan dihapus.",
+                        "Only truly empty folders (with no hidden files) will be deleted."))
+                    .setNegativeButton(Lang.t(this, "Batal", "Cancel"), null)
+                    .setPositiveButton(Lang.t(this, "Hapus folder kosong", "Delete empty folders"),
+                        (d, w) -> executeRemoveEmptyDirs(targets))
                     .show();
             });
         });
@@ -579,11 +759,12 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                 if (index != null && index.deleteEmptyDir(dir)) deleted++;
             }
             int finalDeleted = deleted;
+            if (index != null) event("summary", DeviceData.summary(index, revision, protectedPaths()));
             runOnUiThread(() -> {
                 if (!closed) {
                     busy = false;
-                    message(finalDeleted + " folder kosong dihapus.");
-                    scan();
+                    device();
+                    message(Lang.t(this, finalDeleted + " folder kosong dihapus.", finalDeleted + " empty folders removed."));
                 }
             });
         });
@@ -592,6 +773,9 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
     private void prepareRemoval(JSONObject options) {
         JSONArray ids = options.optJSONArray("ids");
         if (ids == null || ids.length() == 0 || ids.length() > 100) return;
+        boolean useQuarantine = options.has("quarantine")
+            ? options.optBoolean("quarantine")
+            : prefs().getBoolean("quarantineMode", true);
         busy = true;
         files.execute(() -> {
             Set<Integer> unique = new LinkedHashSet<>();
@@ -599,15 +783,18 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
             List<FileIndex.Entry> targets = new ArrayList<>();
             if (index != null && revision == options.optInt("revision", -1)) {
                 for (int id : unique) {
-                    if (id >= 0 && id < index.entries.size() && !protectedPaths().contains(index.entries.get(id).relative))
-                        targets.add(index.entries.get(id));
+                    if (id >= 0 && id < index.entries.size()) {
+                        FileIndex.Entry e = index.entries.get(id);
+                        if (!e.removed && !protectedPaths().contains(e.relative)) targets.add(e);
+                    }
                 }
             }
             runOnUiThread(() -> {
                 if (closed || isFinishing()) return;
                 if (targets.size() != unique.size()) {
                     busy = false;
-                    message("Pilihan berubah atau berisi berkas yang dilindungi. Periksa kembali.");
+                    message(Lang.t(this, "Pilihan berubah atau berisi berkas yang dilindungi. Periksa kembali.",
+                        "Selection changed or contains a protected file. Please review."));
                     return;
                 }
                 StringBuilder names = new StringBuilder();
@@ -616,71 +803,117 @@ public class MainActivity extends Activity implements PreviewSession.SyncListene
                     names.append("\n\n").append(file.relative);
                     bytes += file.bytes;
                 }
-                new AlertDialog.Builder(this).setTitle("Hapus " + targets.size() + " berkas?")
-                    .setMessage("Total " + Formatter.formatShortFileSize(this, bytes)
-                        + ". Berkas berikut akan dihapus permanen." + names)
-                    .setNegativeButton("Batal", (d, w) -> busy = false)
-                    .setOnCancelListener(d -> busy = false)
-                    .setPositiveButton("Hapus permanen", (d, w) -> remove(targets)).show();
+                String totalStr = Formatter.formatShortFileSize(this, bytes);
+                String title = useQuarantine
+                    ? Lang.t(this, "Karantina " + targets.size() + " berkas?", "Quarantine " + targets.size() + " files?")
+                    : Lang.t(this, "Hapus " + targets.size() + " berkas?", "Delete " + targets.size() + " files?");
+                String msg = useQuarantine
+                    ? Lang.t(this,
+                        "Total " + totalStr + ". Berkas dipindahkan ke Karantina (" + Quarantine.KEEP_DAYS
+                            + " hari) dan bisa dipulihkan kapan saja sebelum dihapus permanen." + names,
+                        "Total " + totalStr + ". Files move to Quarantine (" + Quarantine.KEEP_DAYS
+                            + " days) and can be restored anytime before permanent deletion." + names)
+                    : Lang.t(this,
+                        "Total " + totalStr + ". Berkas berikut akan dihapus permanen tanpa melalui tempat sampah." + names,
+                        "Total " + totalStr + ". These files will be permanently deleted without trash." + names);
+
+                AlertDialog.Builder dlg = new AlertDialog.Builder(this)
+                    .setTitle(title)
+                    .setMessage(msg)
+                    .setNegativeButton(Lang.t(this, "Batal", "Cancel"), (d, w) -> busy = false)
+                    .setOnCancelListener(d -> busy = false);
+                if (useQuarantine) {
+                    dlg.setPositiveButton(Lang.t(this, "Pindah ke karantina", "Move to quarantine"),
+                        (d, w) -> remove(targets, true));
+                    dlg.setNeutralButton(Lang.t(this, "Hapus permanen", "Delete permanently"),
+                        (d, w) -> remove(targets, false));
+                } else {
+                    dlg.setPositiveButton(Lang.t(this, "Hapus permanen", "Delete permanently"),
+                        (d, w) -> remove(targets, false));
+                }
+                dlg.show();
             });
         });
     }
 
-    private void remove(List<FileIndex.Entry> targets) {
+    private void remove(List<FileIndex.Entry> targets, boolean useQuarantine) {
         event("removing", json());
         files.execute(() -> {
-            List<String> removed = new ArrayList<>();
+            List<String> affected = new ArrayList<>();
             JSONArray failed = new JSONArray();
             long bytes = 0;
             for (FileIndex.Entry file : targets) {
-                if (index != null && !protectedPaths().contains(file.relative)
-                        && Environment.isExternalStorageManager() && index.deleteUnchanged(file)) {
-                    bytes += file.bytes;
-                    removed.add(file.path.toString());
-                } else failed.put(file.relative);
+                if (index != null && !protectedPaths().contains(file.relative) && Environment.isExternalStorageManager()) {
+                    boolean ok = useQuarantine ? quarantine.add(index, file) : index.deleteUnchanged(file);
+                    if (ok) {
+                        bytes += file.bytes;
+                        affected.add(file.path.toString());
+                        continue;
+                    }
+                }
+                failed.put(file.relative);
             }
-            JSONObject result = json("time", System.currentTimeMillis(), "count", removed.size(),
-                "bytes", bytes, "failed", failed.length());
+            JSONObject result = json("time", System.currentTimeMillis(), "count", affected.size(),
+                "bytes", bytes, "failed", failed.length(), "quarantined", useQuarantine);
             JSONArray log = new JSONArray().put(result);
             JSONArray previous = history();
             for (int i = 0; i < Math.min(19, previous.length()); i++) log.put(previous.opt(i));
-            getSharedPreferences("local", MODE_PRIVATE).edit().putString("history", log.toString()).apply();
-            if (!removed.isEmpty()) MediaScannerConnection.scanFile(this, removed.toArray(new String[0]), null, null);
+            prefs().edit().putString("history", log.toString()).apply();
+            if (!affected.isEmpty()) MediaScannerConnection.scanFile(this, affected.toArray(new String[0]), null, null);
+
+            // Incremental update: drop removed entries from DuplicateFinder & re-emit summary without a full disk rescan.
+            if (index != null) {
+                duplicates = duplicates.pruned(index);
+                event("summary", DeviceData.summary(index, revision, protectedPaths()));
+                if (duplicates.computed) {
+                    event("dupDone", json("groups", duplicates.groupCount, "bytes", duplicates.extraBytes,
+                        "skipped", duplicates.skipped, "revision", revision));
+                }
+            }
+            event("quarantine", quarantine.listJson());
             event("history", log);
             event("removed", json("result", result, "failedNames", failed));
-            runOnUiThread(() -> { if (!closed) { busy = false; scan(); } });
+            runOnUiThread(() -> {
+                if (!closed) {
+                    busy = false;
+                    device();
+                }
+            });
         });
     }
 
     private void exportHistory() {
         JSONArray log = history();
         if (log.length() == 0) {
-            message("Belum ada riwayat pembersihan untuk diekspor.");
+            message(Lang.t(this, "Belum ada riwayat pembersihan untuk diekspor.", "No cleanup history to export yet."));
             return;
         }
-        StringBuilder sb = new StringBuilder("Riwayat Pembersihan Lega (" + Build.MODEL + ")\n\n");
+        StringBuilder sb = new StringBuilder(Lang.t(this, "Riwayat Pembersihan Lega (", "Lega Cleanup History (") + Build.MODEL + ")\n\n");
         for (int i = 0; i < log.length(); i++) {
             JSONObject row = log.optJSONObject(i);
             if (row == null) continue;
+            boolean q = row.optBoolean("quarantined", false);
             sb.append(i + 1).append(". ")
-                .append(row.optInt("count")).append(" berkas dihapus (")
+                .append(row.optInt("count"))
+                .append(q ? Lang.t(this, " berkas dikarantina (", " files quarantined (")
+                    : Lang.t(this, " berkas dihapus (", " files deleted ("))
                 .append(Formatter.formatShortFileSize(this, row.optLong("bytes"))).append(')');
-            if (row.optInt("failed") > 0) sb.append(", ").append(row.optInt("failed")).append(" gagal");
+            if (row.optInt("failed") > 0) sb.append(", ").append(row.optInt("failed")).append(Lang.t(this, " gagal", " failed"));
             sb.append('\n');
         }
         Intent send = new Intent(Intent.ACTION_SEND)
             .setType("text/plain")
-            .putExtra(Intent.EXTRA_SUBJECT, "Riwayat Pembersihan Lega")
+            .putExtra(Intent.EXTRA_SUBJECT, Lang.t(this, "Riwayat Pembersihan Lega", "Lega Cleanup History"))
             .putExtra(Intent.EXTRA_TEXT, sb.toString());
         try {
-            startActivity(Intent.createChooser(send, "Bagikan riwayat"));
+            startActivity(Intent.createChooser(send, Lang.t(this, "Bagikan riwayat", "Share history")));
         } catch (ActivityNotFoundException e) {
-            message("Aplikasi berbagi tidak tersedia.");
+            message(Lang.t(this, "Aplikasi berbagi tidak tersedia.", "No sharing app available."));
         }
     }
 
     private JSONArray history() {
-        try { return new JSONArray(getSharedPreferences("local", MODE_PRIVATE).getString("history", "[]")); }
+        try { return new JSONArray(prefs().getString("history", "[]")); }
         catch (JSONException error) { return new JSONArray(); }
     }
 

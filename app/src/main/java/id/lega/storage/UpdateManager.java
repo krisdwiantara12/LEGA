@@ -27,7 +27,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static id.lega.storage.DeviceData.json;
@@ -37,6 +36,7 @@ final class UpdateManager {
     private static final Pattern BRANCH_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]+$");
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 20_000;
+    private static final long AUTO_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000;
 
     interface Callback {
         void onEvent(String event, JSONObject data);
@@ -89,6 +89,14 @@ final class UpdateManager {
         );
     }
 
+    boolean shouldAutoCheck() {
+        SharedPreferences prefs = context.getSharedPreferences("local", Context.MODE_PRIVATE);
+        if (!prefs.getBoolean("autoCheckUpdate", true)) return false;
+        if (configJson().optString("repo").isEmpty()) return false;
+        long last = prefs.getLong("lastUpdateCheck", 0);
+        return System.currentTimeMillis() - last >= AUTO_CHECK_INTERVAL_MS;
+    }
+
     boolean saveRepoConfig(String rawRepo, String rawBranch) {
         SharedPreferences.Editor editor = context.getSharedPreferences("local", Context.MODE_PRIVATE).edit();
         if (rawRepo == null || rawRepo.trim().isEmpty()) {
@@ -121,18 +129,25 @@ final class UpdateManager {
         }
     }
 
-    void checkUpdate(Callback cb) {
+    void checkUpdate(boolean silent, Callback cb) {
         JSONObject cfg = configJson();
         String repo = cfg.optString("repo");
         String branch = cfg.optString("branch", "main");
         if (repo.isEmpty()) {
-            cb.onEvent("updateStatus", json(
-                "state", "unconfigured",
-                "message", "Repositori GitHub belum diatur. Isi username/nama-repo untuk mengaktifkan pengecekan pembaruan."
-            ));
+            if (!silent) {
+                cb.onEvent("updateStatus", json(
+                    "state", "unconfigured",
+                    "message", Lang.t(context,
+                        "Repositori GitHub belum diatur. Isi username/nama-repo untuk mengaktifkan pengecekan pembaruan.",
+                        "GitHub repository is not configured yet. Enter owner/repo to enable update checks.")
+                ));
+            }
             return;
         }
-        cb.onEvent("updateStatus", json("state", "checking", "message", "Memeriksa pembaruan di GitHub..."));
+        if (!silent) {
+            cb.onEvent("updateStatus", json("state", "checking",
+                "message", Lang.t(context, "Memeriksa pembaruan di GitHub...", "Checking GitHub for updates...")));
+        }
 
         try {
             JSONObject manifest = fetchBranchManifest(repo, branch);
@@ -145,21 +160,30 @@ final class UpdateManager {
                 : fetchLatestReleaseResult(repo);
 
             if (result == null) {
-                cb.onEvent("updateStatus", json(
-                    "state", "error",
-                    "message", "Berkas update.json maupun GitHub Release belum ditemukan di repositori " + repo + "."
-                ));
+                if (!silent) {
+                    cb.onEvent("updateStatus", json(
+                        "state", "error",
+                        "message", Lang.t(context,
+                            "Berkas update.json maupun GitHub Release belum ditemukan di repositori " + repo + ".",
+                            "Neither update.json nor a GitHub Release was found in " + repo + ".")
+                    ));
+                }
                 return;
             }
             long now = System.currentTimeMillis();
             context.getSharedPreferences("local", Context.MODE_PRIVATE).edit().putLong("lastUpdateCheck", now).apply();
             result.put("checkedAt", now);
+            result.put("silent", silent);
             cb.onEvent("updateStatus", result);
         } catch (IOException | JSONException e) {
-            cb.onEvent("updateStatus", json(
-                "state", "error",
-                "message", "Gagal terhubung ke GitHub. Periksa koneksi internet atau nama repositori (" + repo + ")."
-            ));
+            if (!silent) {
+                cb.onEvent("updateStatus", json(
+                    "state", "error",
+                    "message", Lang.t(context,
+                        "Gagal terhubung ke GitHub. Periksa koneksi internet atau nama repositori (" + repo + ").",
+                        "Could not reach GitHub. Check your internet connection or repository (" + repo + ").")
+                ));
+            }
         }
     }
 
@@ -229,13 +253,17 @@ final class UpdateManager {
         String state = newer ? (sdkOk && hasValidUrl ? "available" : "incompatible") : "uptodate";
         String msg;
         if (!newer) {
-            msg = "Anda sudah memakai versi terbaru (v" + curName + ").";
+            msg = Lang.t(context, "Anda sudah memakai versi terbaru (v" + curName + ").",
+                "You are already on the latest version (v" + curName + ").");
         } else if (!sdkOk) {
-            msg = "Versi baru (v" + remoteName + ") membutuhkan Android API " + minSdk + " ke atas.";
+            msg = Lang.t(context, "Versi baru (v" + remoteName + ") membutuhkan Android API " + minSdk + " ke atas.",
+                "New version (v" + remoteName + ") requires Android API " + minSdk + " or higher.");
         } else if (!hasValidUrl) {
-            msg = "Versi baru (v" + remoteName + ") terdeteksi, tetapi tautan unduhan APK GitHub tidak valid.";
+            msg = Lang.t(context, "Versi baru (v" + remoteName + ") terdeteksi, tetapi tautan unduhan APK GitHub tidak valid.",
+                "New version (v" + remoteName + ") found, but the GitHub APK download URL is invalid.");
         } else {
-            msg = "Pembaruan v" + remoteName + " tersedia.";
+            msg = Lang.t(context, "Pembaruan v" + remoteName + " tersedia.",
+                "Update v" + remoteName + " is available.");
         }
 
         return json(
@@ -303,20 +331,22 @@ final class UpdateManager {
             || h.equals("github-releases.githubusercontent.com");
     }
 
-    void cancelDownload() {
-        cancelled.set(true);
-    }
+    void cancelDownload() { cancelled.set(true); }
 
     void downloadAndInstall(String apkUrl, String expectedSha256, Callback cb) {
         if (!isAllowedGitHubUrl(apkUrl)) {
-            cb.onEvent("updateStatus", json("state", "error", "message", "Tautan APK bukan berasal dari domain resmi GitHub."));
+            cb.onEvent("updateStatus", json("state", "error",
+                "message", Lang.t(context, "Tautan APK bukan berasal dari domain resmi GitHub.",
+                    "APK URL is not from an official GitHub domain.")));
             return;
         }
         cancelled.set(false);
         downloadedApk = null;
         File dir = new File(context.getCacheDir(), "updates");
         if (!dir.exists() && !dir.mkdirs()) {
-            cb.onEvent("updateStatus", json("state", "error", "message", "Gagal menyiapkan folder unduhan sementara."));
+            cb.onEvent("updateStatus", json("state", "error",
+                "message", Lang.t(context, "Gagal menyiapkan folder unduhan sementara.",
+                    "Could not prepare temporary download folder.")));
             return;
         }
         File[] old = dir.listFiles();
@@ -331,7 +361,10 @@ final class UpdateManager {
             conn = openWithRedirects(apkUrl, "application/vnd.android.package-archive,application/octet-stream");
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
-                cb.onEvent("updateStatus", json("state", "error", "message", "Unduhan gagal (HTTP " + code + "). Pastikan file APK sudah di-push ke GitHub."));
+                cb.onEvent("updateStatus", json("state", "error",
+                    "message", Lang.t(context,
+                        "Unduhan gagal (HTTP " + code + "). Pastikan file APK sudah di-push ke GitHub.",
+                        "Download failed (HTTP " + code + "). Make sure the APK is pushed to GitHub.")));
                 return;
             }
             long total = conn.getContentLengthLong();
@@ -347,7 +380,8 @@ final class UpdateManager {
                 while ((n = in.read(buf)) != -1) {
                     if (cancelled.get()) {
                         part.delete();
-                        cb.onEvent("updateStatus", json("state", "cancelled", "message", "Unduhan pembaruan dibatalkan."));
+                        cb.onEvent("updateStatus", json("state", "cancelled",
+                            "message", Lang.t(context, "Unduhan pembaruan dibatalkan.", "Update download cancelled.")));
                         return;
                     }
                     out.write(buf, 0, n);
@@ -366,25 +400,33 @@ final class UpdateManager {
                 String actual = toHex(sha.digest());
                 if (!actual.equalsIgnoreCase(expectedSha256)) {
                     part.delete();
-                    cb.onEvent("updateStatus", json("state", "error", "message", "Verifikasi SHA-256 APK gagal. Unduhan dibatalkan demi keamanan."));
+                    cb.onEvent("updateStatus", json("state", "error",
+                        "message", Lang.t(context,
+                            "Verifikasi SHA-256 APK gagal. Unduhan dibatalkan demi keamanan.",
+                            "APK SHA-256 check failed. Download cancelled for safety.")));
                     return;
                 }
             }
             if (!part.renameTo(dest)) {
                 part.delete();
-                cb.onEvent("updateStatus", json("state", "error", "message", "Gagal menyimpan paket pembaruan."));
+                cb.onEvent("updateStatus", json("state", "error",
+                    "message", Lang.t(context, "Gagal menyimpan paket pembaruan.", "Could not save update package.")));
                 return;
             }
 
             PackageInfo pkg = context.getPackageManager().getPackageArchiveInfo(dest.getAbsolutePath(), 0);
             if (pkg == null || !context.getPackageName().equals(pkg.packageName)) {
                 dest.delete();
-                cb.onEvent("updateStatus", json("state", "error", "message", "Berkas yang diunduh bukan paket APK resmi Lega."));
+                cb.onEvent("updateStatus", json("state", "error",
+                    "message", Lang.t(context, "Berkas yang diunduh bukan paket APK resmi Lega.",
+                        "Downloaded file is not an official Lega APK.")));
                 return;
             }
             if (pkg.getLongVersionCode() < currentVersionCode()) {
                 dest.delete();
-                cb.onEvent("updateStatus", json("state", "error", "message", "Versi APK unduhan lebih lama dari yang terpasang."));
+                cb.onEvent("updateStatus", json("state", "error",
+                    "message", Lang.t(context, "Versi APK unduhan lebih lama dari yang terpasang.",
+                        "Downloaded APK version is older than the installed build.")));
                 return;
             }
 
@@ -397,7 +439,8 @@ final class UpdateManager {
             }
         } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
             part.delete();
-            cb.onEvent("updateStatus", json("state", "error", "message", "Unduhan terganggu: " + e.getMessage()));
+            cb.onEvent("updateStatus", json("state", "error",
+                "message", Lang.t(context, "Unduhan terganggu: ", "Download interrupted: ") + e.getMessage()));
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -429,7 +472,7 @@ final class UpdateManager {
                 int total = 0;
                 while ((n = in.read(buf)) != -1) {
                     total += n;
-                    if (total > 512 * 1024) throw new IOException("Respons terlalu besar.");
+                    if (total > 512 * 1024) throw new IOException("Response too large.");
                     out.write(buf, 0, n);
                 }
                 return new String(out.toByteArray(), StandardCharsets.UTF_8);
@@ -442,7 +485,7 @@ final class UpdateManager {
     private HttpURLConnection openWithRedirects(String initialUrl, String accept) throws IOException {
         String current = initialUrl;
         for (int hop = 0; hop < 6; hop++) {
-            if (!isAllowedGitHubUrl(current)) throw new IOException("Host tidak diizinkan: " + current);
+            if (!isAllowedGitHubUrl(current)) throw new IOException("Disallowed host: " + current);
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
@@ -457,13 +500,13 @@ final class UpdateManager {
                     || status == 307 || status == 308) {
                 String location = conn.getHeaderField("Location");
                 conn.disconnect();
-                if (location == null || location.isEmpty()) throw new IOException("Redirect kosong.");
+                if (location == null || location.isEmpty()) throw new IOException("Empty redirect.");
                 current = new URL(new URL(current), location).toString();
                 continue;
             }
             return conn;
         }
-        throw new IOException("Terlalu banyak pengalihan.");
+        throw new IOException("Too many redirects.");
     }
 
     private static String toHex(byte[] bytes) {

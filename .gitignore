@@ -1,5 +1,11 @@
-.gradle/
+﻿.gradle/
 **/build/
 local.properties
 .idea/
 *.iml
+
+# Kunci tanda tangan APK. Jangan pernah di-upload ke repo publik.
+keystore/
+keystore.properties
+*.jks
+*.keystore

@@ -2,8 +2,9 @@ package id.lega.storage;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
-import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -17,7 +18,6 @@ import android.graphics.pdf.PdfRenderer;
 import android.media.AudioManager;
 import android.media.ExifInterface;
 import android.media.MediaMetadataRetriever;
-import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -29,6 +29,7 @@ import android.text.TextUtils;
 import android.text.format.Formatter;
 import android.util.Xml;
 import android.view.Gravity;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
 import android.webkit.MimeTypeMap;
@@ -40,9 +41,15 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
-import android.widget.VideoView;
 
 import androidx.core.content.FileProvider;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.exoplayer.ExoPlayer;
 
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
@@ -57,7 +64,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Locale;
@@ -77,26 +83,28 @@ public final class PreviewActivity extends Activity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler timer = new Handler(Looper.getMainLooper());
     private int paper, surface, ink, muted, darkStage, forest, lime, limeInk, danger, line;
-    private boolean darkTheme;
 
     private File file;
-    private long expectedBytes, expectedModified;
+    private long expectedBytes, expectedModified, position;
     private int revision = -1, fileId = -1;
     private String kind, ext;
 
     private TextView titleView, subView, status;
     private FrameLayout stage;
-    private LinearLayout controls, triageRow, navRow;
-    private Button protectBtn, selectBtn, prevBtn, nextBtn, openOtherBtn;
+    private LinearLayout controls, triageRow, navRow, utilityRow;
+    private Button protectBtn, selectBtn, prevBtn, nextBtn, openOtherBtn, copyPathBtn;
 
-    private VideoView player;
-    private MediaPlayer activeMediaPlayer;
+    private ExoPlayer player;
+    private SurfaceView videoSurface;
     private ImageView videoPoster;
     private SeekBar seek;
     private Button playBtn, muteBtn;
-    private int position, pdfPage, loadId;
+    private int pdfPage, loadId, videoW, videoH;
+    private float videoRatio = 1f;
     private boolean prepared, seeking, started, mutedAudio, autoStartPending;
     private Animatable animation;
+
+    private String t(String id, String en) { return Lang.t(this, id, en); }
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -109,7 +117,7 @@ public final class PreviewActivity extends Activity {
         fileId = getIntent().getIntExtra("id", -1);
 
         if (saved != null) {
-            position = saved.getInt("position");
+            position = saved.getLong("position");
             pdfPage = saved.getInt("page");
             mutedAudio = saved.getBoolean("muted");
         }
@@ -121,7 +129,7 @@ public final class PreviewActivity extends Activity {
     }
 
     private void applyThemePalette() {
-        darkTheme = "dark".equals(getSharedPreferences("local", MODE_PRIVATE).getString("theme", "light"));
+        boolean darkTheme = "dark".equals(getSharedPreferences("local", MODE_PRIVATE).getString("theme", "light"));
         if (darkTheme) {
             paper = 0xff121a15;
             surface = 0xff19241d;
@@ -168,8 +176,7 @@ public final class PreviewActivity extends Activity {
         head.setBackgroundColor(paper);
         base.addView(head);
 
-        Button backBtn = pillButton("Kembali", surface, ink, line, v -> finish());
-        head.addView(backBtn);
+        head.addView(pillButton(t("Kembali", "Back"), surface, ink, line, v -> finish()));
 
         LinearLayout titleBox = column();
         titleBox.setPadding(dp(10), 0, dp(8), 0);
@@ -184,22 +191,23 @@ public final class PreviewActivity extends Activity {
         titleBox.addView(subView);
         head.addView(titleBox, new LinearLayout.LayoutParams(0, -2, 1));
 
-        Button shareBtn = pillButton("Bagikan", surface, ink, line, v -> shareFile());
-        head.addView(shareBtn);
+        head.addView(pillButton(t("Bagikan", "Share"), surface, ink, line, v -> shareFile()));
 
         stage = new FrameLayout(this);
         stage.setBackgroundColor(darkStage);
+        stage.addOnLayoutChangeListener((v, l, t0, r, b, ol, ot, or0, ob) -> fitVideoSurface());
         base.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(line);
+        base.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
 
         LinearLayout foot = column();
         foot.setBackgroundColor(surface);
         foot.setPadding(dp(14), dp(10), dp(14), dp(12));
-        View divider = new View(this);
-        divider.setBackgroundColor(line);
-        base.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
         base.addView(foot);
 
-        status = label("Membuka pratinjau...", 13, muted);
+        status = label(t("Membuka pratinjau...", "Opening preview..."), 13, muted);
         status.setPadding(0, 0, 0, dp(6));
         foot.addView(status);
 
@@ -208,8 +216,8 @@ public final class PreviewActivity extends Activity {
 
         triageRow = new LinearLayout(this);
         triageRow.setPadding(0, dp(6), 0, 0);
-        protectBtn = pillButton("Lindungi", surface, ink, line, v -> onToggleProtect());
-        selectBtn = pillButton("Pilih hapus", forest, Color.WHITE, 0, v -> onToggleSelect());
+        protectBtn = pillButton(t("Lindungi", "Protect"), surface, ink, line, v -> onToggleProtect());
+        selectBtn = pillButton(t("Pilih hapus", "Select"), forest, Color.WHITE, 0, v -> onToggleSelect());
         LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, -2, 1);
         half.setMargins(0, 0, dp(6), 0);
         triageRow.addView(protectBtn, half);
@@ -218,18 +226,23 @@ public final class PreviewActivity extends Activity {
 
         navRow = new LinearLayout(this);
         navRow.setPadding(0, dp(6), 0, 0);
-        prevBtn = pillButton("Sebelumnya", surface, ink, line, v -> stepQueue(-1));
-        nextBtn = pillButton("Berikutnya", surface, ink, line, v -> stepQueue(1));
+        prevBtn = pillButton(t("Sebelumnya", "Previous"), surface, ink, line, v -> stepQueue(-1));
+        nextBtn = pillButton(t("Berikutnya", "Next"), surface, ink, line, v -> stepQueue(1));
         LinearLayout.LayoutParams navHalf = new LinearLayout.LayoutParams(0, -2, 1);
         navHalf.setMargins(0, 0, dp(6), 0);
         navRow.addView(prevBtn, navHalf);
         navRow.addView(nextBtn, new LinearLayout.LayoutParams(0, -2, 1));
         foot.addView(navRow);
 
-        openOtherBtn = pillButton("Buka dengan aplikasi lain", paper, ink, line, v -> openElsewhere());
-        LinearLayout.LayoutParams full = new LinearLayout.LayoutParams(-1, -2);
-        full.setMargins(0, dp(6), 0, 0);
-        foot.addView(openOtherBtn, full);
+        utilityRow = new LinearLayout(this);
+        utilityRow.setPadding(0, dp(6), 0, 0);
+        copyPathBtn = pillButton(t("Salin jalur", "Copy path"), paper, ink, line, v -> copyPath());
+        openOtherBtn = pillButton(t("Buka di app lain", "Open in other app"), paper, ink, line, v -> openElsewhere());
+        LinearLayout.LayoutParams utilHalf = new LinearLayout.LayoutParams(0, -2, 1);
+        utilHalf.setMargins(0, 0, dp(6), 0);
+        utilityRow.addView(copyPathBtn, utilHalf);
+        utilityRow.addView(openOtherBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        foot.addView(utilityRow);
 
         setContentView(base);
     }
@@ -244,6 +257,9 @@ public final class PreviewActivity extends Activity {
         fileId = id;
         pdfPage = 0;
         position = 0;
+        videoW = 0;
+        videoH = 0;
+        videoRatio = 1f;
         autoStartPending = allowAutoPlay;
 
         kind = FileIndex.category(file.getName());
@@ -265,7 +281,7 @@ public final class PreviewActivity extends Activity {
         int cursor = PreviewSession.cursor(revision);
         String sizeText = Formatter.formatShortFileSize(this, Math.max(0, expectedBytes));
         if (hasSession && total > 1) {
-            subView.setText((cursor + 1) + " dari " + total + " · " + sizeText);
+            subView.setText((cursor + 1) + " / " + total + " · " + sizeText);
             navRow.setVisibility(View.VISIBLE);
             prevBtn.setEnabled(cursor > 0);
             nextBtn.setEnabled(cursor + 1 < total);
@@ -278,18 +294,18 @@ public final class PreviewActivity extends Activity {
         FileIndex.Entry entry = PreviewSession.currentEntry(revision);
         boolean locked = PreviewSession.isLocked(revision, entry);
         boolean selected = PreviewSession.isSelected(revision, fileId);
-        protectBtn.setText(locked ? "Dilindungi" : "Lindungi");
+        protectBtn.setText(locked ? t("Dilindungi", "Protected") : t("Lindungi", "Protect"));
         styleButton(protectBtn, locked ? lime : surface, locked ? limeInk : ink, locked ? 0 : line);
 
         selectBtn.setEnabled(!locked);
         if (locked) {
-            selectBtn.setText("Terkunci");
+            selectBtn.setText(t("Terkunci", "Locked"));
             styleButton(selectBtn, paper, muted, line);
         } else if (selected) {
-            selectBtn.setText("Dipilih hapus");
+            selectBtn.setText(t("Dipilih hapus", "Selected"));
             styleButton(selectBtn, danger, Color.WHITE, 0);
         } else {
-            selectBtn.setText("Pilih hapus");
+            selectBtn.setText(t("Pilih hapus", "Select"));
             styleButton(selectBtn, forest, Color.WHITE, 0);
         }
     }
@@ -298,7 +314,9 @@ public final class PreviewActivity extends Activity {
         if (!PreviewSession.matches(revision) || fileId < 0) return;
         boolean locked = PreviewSession.toggleProtect(revision, fileId);
         updateTriageButtons();
-        Toast.makeText(this, locked ? "Berkas dilindungi." : "Perlindungan dilepas.", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this,
+            locked ? t("Berkas dilindungi.", "File protected.") : t("Perlindungan dilepas.", "Protection removed."),
+            Toast.LENGTH_SHORT).show();
     }
 
     private void onToggleSelect() {
@@ -306,7 +324,8 @@ public final class PreviewActivity extends Activity {
         boolean wasSelected = PreviewSession.isSelected(revision, fileId);
         boolean nowSelected = PreviewSession.toggleSelect(revision, fileId);
         if (!wasSelected && !nowSelected && PreviewSession.selectedCount() >= 100) {
-            Toast.makeText(this, "Maksimal 100 berkas dipilih sekaligus.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, t("Maksimal 100 berkas dipilih sekaligus.", "Maximum 100 files can be selected at once."),
+                Toast.LENGTH_SHORT).show();
         }
         updateTriageButtons();
     }
@@ -340,7 +359,8 @@ public final class PreviewActivity extends Activity {
 
     private void openCurrent() {
         if (!readable()) {
-            error("Berkas berubah atau akses dicabut. Kembali dan pindai ulang.");
+            error(t("Berkas berubah atau akses dicabut. Kembali dan pindai ulang.",
+                "File changed or access revoked. Go back and rescan."));
             return;
         }
         if (kind.equals("video") || kind.equals("audio")) {
@@ -354,7 +374,7 @@ public final class PreviewActivity extends Activity {
 
     private void openDocument() {
         int request = ++loadId;
-        status.setText("Membuka pratinjau...");
+        status.setText(t("Membuka pratinjau...", "Opening preview..."));
         controls.removeAllViews();
         int pageNumber = pdfPage;
         File target = file;
@@ -373,7 +393,7 @@ public final class PreviewActivity extends Activity {
                 } else if (fileExt.equals("docx") || fileExt.equals("odt") || fileExt.equals("epub")) {
                     loadOfficeOrEpub(request, target, fileExt);
                 } else if (fileExt.equals("zip") || fileExt.equals("jar")) {
-                    loadZipEntries(request, target, "Isi arsip ZIP");
+                    loadZipEntries(request, target, t("Isi arsip ZIP", "ZIP archive entries"));
                 } else if (TEXT_EXTS.contains(fileExt) || looksLikeUtf8Text(target)) {
                     loadTextFile(request, target);
                 } else {
@@ -381,7 +401,9 @@ public final class PreviewActivity extends Activity {
                     publish(request, () -> showBinarySummary(target, mime));
                 }
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
-                publish(request, () -> error("Pratinjau gagal dibuka. Berkas mungkin rusak, terkunci, atau formatnya belum didukung."));
+                publish(request, () -> error(t(
+                    "Pratinjau gagal dibuka. Berkas mungkin rusak, terkunci, atau formatnya belum didukung.",
+                    "Preview failed to load. The file may be corrupt, locked, or unsupported.")));
             }
         });
     }
@@ -399,7 +421,7 @@ public final class PreviewActivity extends Activity {
             });
         } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
             fallback = Thumbnails.decodeSampledBitmap(target.getAbsolutePath(), 1200);
-            if (fallback == null) throw new IOException("Decode foto gagal.");
+            if (fallback == null) throw new IOException("Decode failed.");
         }
         Drawable finalDrawable = drawable;
         Bitmap finalFallback = fallback;
@@ -427,7 +449,8 @@ public final class PreviewActivity extends Activity {
                 sb.append(date.trim());
             }
         } catch (IOException | RuntimeException ignored) { }
-        return sb.length() > 0 ? sb.toString() : "Cubit untuk memperbesar. Geser untuk melihat detail.";
+        return sb.length() > 0 ? sb.toString() : t("Cubit untuk memperbesar. Geser untuk melihat detail.",
+            "Pinch to zoom. Drag to pan.");
     }
 
     private void loadPdf(int request, File target, int pageNumber) throws IOException {
@@ -445,7 +468,7 @@ public final class PreviewActivity extends Activity {
                 p.render(image, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
                 publish(request, () -> {
                     pdfPage = safePage;
-                    showImage(null, image, pages, "Halaman " + (safePage + 1) + " dari " + pages);
+                    showImage(null, image, pages, t("Halaman ", "Page ") + (safePage + 1) + t(" dari ", " of ") + pages);
                 });
             }
         }
@@ -456,9 +479,10 @@ public final class PreviewActivity extends Activity {
         PackageInfo pkgInfo = pm.getPackageArchiveInfo(target.getAbsolutePath(), PackageManager.GET_PERMISSIONS);
         if (pkgInfo == null || pkgInfo.applicationInfo == null) {
             try {
-                loadZipEntries(request, target, "Isi paket APK");
+                loadZipEntries(request, target, t("Isi paket APK", "APK archive entries"));
             } catch (IOException e) {
-                publish(request, () -> error("Installer APK tidak dapat dibaca. Berkas mungkin rusak."));
+                publish(request, () -> error(t("Installer APK tidak dapat dibaca. Berkas mungkin rusak.",
+                    "APK installer cannot be read. File may be corrupt.")));
             }
             return;
         }
@@ -476,17 +500,17 @@ public final class PreviewActivity extends Activity {
         int targetSdk = pkgInfo.applicationInfo.targetSdkVersion;
         String[] perms = pkgInfo.requestedPermissions;
 
-        String installedStatus = "Belum terpasang di perangkat ini";
+        String installedStatus = t("Belum terpasang di perangkat ini", "Not installed on this device");
         try {
             PackageInfo current = pm.getPackageInfo(pkgName, 0);
             long curCode = current.getLongVersionCode();
             String curVer = current.versionName != null ? current.versionName : "-";
             if (curCode > verCode) {
-                installedStatus = "Sudah terpasang versi lebih baru: v" + curVer + " (" + curCode + ")";
+                installedStatus = t("Sudah terpasang versi lebih baru: v", "Newer version installed: v") + curVer + " (" + curCode + ")";
             } else if (curCode == verCode) {
-                installedStatus = "Sudah terpasang versi yang sama: v" + curVer + " (" + curCode + ")";
+                installedStatus = t("Sudah terpasang versi yang sama: v", "Same version already installed: v") + curVer + " (" + curCode + ")";
             } else {
-                installedStatus = "Terpasang versi lama: v" + curVer + " (" + curCode + ")";
+                installedStatus = t("Terpasang versi lama: v", "Older version installed: v") + curVer + " (" + curCode + ")";
             }
         } catch (PackageManager.NameNotFoundException ignored) { }
 
@@ -521,10 +545,10 @@ public final class PreviewActivity extends Activity {
         header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
         body.addView(header);
 
-        addMetaLine(body, "Versi installer", "v" + verName + " (Build " + verCode + ")");
-        addMetaLine(body, "Status di perangkat", installedStatus);
-        addMetaLine(body, "Target Android", "Min SDK " + minSdk + " · Target SDK " + targetSdk);
-        addMetaLine(body, "Lokasi berkas", target.getAbsolutePath());
+        addMetaLine(body, t("Versi installer", "Installer version"), "v" + verName + " (Build " + verCode + ")");
+        addMetaLine(body, t("Status di perangkat", "Device status"), installedStatus);
+        addMetaLine(body, t("Target Android", "Android target"), "Min SDK " + minSdk + " · Target SDK " + targetSdk);
+        addMetaLine(body, t("Lokasi berkas", "File path"), target.getAbsolutePath());
 
         if (perms != null && perms.length > 0) {
             StringBuilder permList = new StringBuilder();
@@ -535,26 +559,30 @@ public final class PreviewActivity extends Activity {
                 permList.append("- ").append(lastDot >= 0 ? p.substring(lastDot + 1) : p);
                 if (i + 1 < showCount) permList.append('\n');
             }
-            if (perms.length > showCount) permList.append("\n...dan ").append(perms.length - showCount).append(" izin lainnya");
-            addMetaLine(body, "Izin diminta (" + perms.length + ")", permList.toString());
+            if (perms.length > showCount) {
+                permList.append('\n').append(t("...dan ", "...and ")).append(perms.length - showCount)
+                    .append(t(" izin lainnya", " more permissions"));
+            }
+            addMetaLine(body, t("Izin diminta", "Requested permissions") + " (" + perms.length + ")", permList.toString());
         }
 
         scroll.addView(body);
         stage.addView(scroll);
-        status.setText("Info paket APK siap diperiksa.");
+        status.setText(t("Info paket APK siap diperiksa.", "APK package info ready."));
 
         controls.removeAllViews();
-        controls.addView(pillButton("Lihat isi berkas dalam arsip APK", paper, ink, line, v -> {
-            int req = ++loadId;
-            status.setText("Membaca entri arsip APK...");
-            worker.execute(() -> {
-                try {
-                    loadZipEntries(req, target, "Isi arsip APK");
-                } catch (IOException e) {
-                    publish(req, () -> error("Gagal membaca isi arsip APK."));
-                }
-            });
-        }));
+        controls.addView(pillButton(t("Lihat isi berkas dalam arsip APK", "Inspect entries inside APK archive"),
+            paper, ink, line, v -> {
+                int req = ++loadId;
+                status.setText(t("Membaca entri arsip APK...", "Reading APK archive entries..."));
+                worker.execute(() -> {
+                    try {
+                        loadZipEntries(req, target, t("Isi arsip APK", "APK archive entries"));
+                    } catch (IOException e) {
+                        publish(req, () -> error(t("Gagal membaca isi arsip APK.", "Failed to read APK archive.")));
+                    }
+                });
+            }));
     }
 
     private void loadZipEntries(int request, File target, String heading) throws IOException {
@@ -578,8 +606,8 @@ public final class PreviewActivity extends Activity {
                 }
             }
         }
-        String summary = heading + " · " + Math.min(150, total) + " dari " + total + " entri ("
-            + Formatter.formatShortFileSize(this, uncompressedTotal) + " tak terkompresi)";
+        String summary = heading + " · " + Math.min(150, total) + t(" dari ", " of ") + total + t(" entri (", " entries (")
+            + Formatter.formatShortFileSize(this, uncompressedTotal) + t(" tak terkompresi)", " uncompressed)");
         publish(request, () -> showText(lines.toString(), summary));
     }
 
@@ -588,11 +616,11 @@ public final class PreviewActivity extends Activity {
         try (ZipFile zip = new ZipFile(target)) {
             if (fileExt.equals("docx")) {
                 ZipEntry doc = zip.getEntry("word/document.xml");
-                if (doc == null) { loadZipEntries(request, target, "Isi berkas DOCX"); return; }
+                if (doc == null) { loadZipEntries(request, target, "DOCX"); return; }
                 extractXmlText(zip.getInputStream(doc), text, "p", "br", "tab");
             } else if (fileExt.equals("odt")) {
                 ZipEntry doc = zip.getEntry("content.xml");
-                if (doc == null) { loadZipEntries(request, target, "Isi berkas ODT"); return; }
+                if (doc == null) { loadZipEntries(request, target, "ODT"); return; }
                 extractXmlText(zip.getInputStream(doc), text, "p", "h", "line-break");
             } else {
                 Enumeration<? extends ZipEntry> items = zip.entries();
@@ -604,15 +632,16 @@ public final class PreviewActivity extends Activity {
                         text.append('\n');
                     }
                 }
-                if (text.length() == 0) { loadZipEntries(request, target, "Isi berkas EPUB"); return; }
+                if (text.length() == 0) { loadZipEntries(request, target, "EPUB"); return; }
             }
         } catch (XmlPullParserException e) {
-            loadZipEntries(request, target, "Isi arsip dokumen");
+            loadZipEntries(request, target, t("Isi arsip dokumen", "Document archive"));
             return;
         }
         String content = text.toString().trim();
-        publish(request, () -> showText(content.isEmpty() ? "(Dokumen tidak berisi teks yang dapat diekstrak)" : content,
-            "Pratinjau teks " + fileExt.toUpperCase(Locale.ROOT) + " (maks. 16.384 karakter)"));
+        publish(request, () -> showText(
+            content.isEmpty() ? t("(Dokumen tidak berisi teks yang dapat diekstrak)", "(Document has no extractable text)") : content,
+            t("Pratinjau teks ", "Text preview ") + fileExt.toUpperCase(Locale.ROOT) + t(" (maks. 16.384 karakter)", " (first 16,384 chars)")));
     }
 
     private static void extractXmlText(InputStream input, StringBuilder out, String... breakTags)
@@ -624,8 +653,8 @@ public final class PreviewActivity extends Activity {
         int event = parser.getEventType();
         while (event != XmlPullParser.END_DOCUMENT && out.length() < 16384) {
             if (event == XmlPullParser.TEXT) {
-                String t = parser.getText();
-                if (t != null) out.append(t);
+                String str = parser.getText();
+                if (str != null) out.append(str);
             } else if (event == XmlPullParser.END_TAG && breaks.contains(parser.getName())) {
                 if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') out.append('\n');
             }
@@ -661,7 +690,8 @@ public final class PreviewActivity extends Activity {
         }
         String text = new String(buffer, 0, Math.min(16384, n));
         boolean clipped = n > 16384;
-        publish(request, () -> showText(text, clipped ? "16.384 karakter pertama (UTF-8)" : "Teks UTF-8"));
+        publish(request, () -> showText(text,
+            clipped ? t("16.384 karakter pertama (UTF-8)", "First 16,384 characters (UTF-8)") : t("Teks UTF-8", "UTF-8 text")));
     }
 
     private void showBinarySummary(File target, String mime) {
@@ -671,21 +701,24 @@ public final class PreviewActivity extends Activity {
         LinearLayout body = column();
         body.setPadding(dp(18), dp(20), dp(18), dp(20));
 
-        TextView heading = label("Pratinjau langsung belum tersedia", 18, ink);
+        TextView heading = label(t("Pratinjau langsung belum tersedia", "Built-in preview unavailable"), 18, ink);
         heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         body.addView(heading);
-        TextView note = label("Gunakan tombol Buka dengan aplikasi lain di bawah untuk memeriksa berkas ini di aplikasi khusus.", 14, muted);
+        TextView note = label(t(
+            "Gunakan tombol Buka di app lain di bawah untuk memeriksa berkas ini di aplikasi khusus.",
+            "Use Open in other app below to inspect this file with a dedicated viewer."), 14, muted);
         note.setPadding(0, dp(6), 0, dp(14));
         body.addView(note);
 
-        addMetaLine(body, "Nama berkas", target.getName());
-        addMetaLine(body, "Ukuran", Formatter.formatFileSize(this, target.length()));
-        addMetaLine(body, "Tipe MIME", mime);
-        addMetaLine(body, "Lokasi", target.getAbsolutePath());
+        addMetaLine(body, t("Nama berkas", "File name"), target.getName());
+        addMetaLine(body, t("Ukuran", "Size"), Formatter.formatFileSize(this, target.length()));
+        addMetaLine(body, t("Tipe MIME", "MIME type"), mime);
+        addMetaLine(body, t("Lokasi", "Path"), target.getAbsolutePath());
 
         scroll.addView(body);
         stage.addView(scroll);
-        status.setText("Format " + (ext.isEmpty() ? "biner" : ext.toUpperCase(Locale.ROOT)) + " siap dibuka dengan aplikasi lain.");
+        status.setText((ext.isEmpty() ? t("Format biner", "Binary format") : ext.toUpperCase(Locale.ROOT))
+            + t(" siap dibuka di aplikasi lain.", " ready to open in another app."));
     }
 
     private void addMetaLine(LinearLayout parent, String key, String value) {
@@ -709,7 +742,7 @@ public final class PreviewActivity extends Activity {
     private void showImage(Drawable drawable, Bitmap bitmap, int pages, String description) {
         stage.removeAllViews();
         ZoomImage image = new ZoomImage(this);
-        image.setContentDescription(pages == 0 ? "Pratinjau foto" : "Pratinjau halaman PDF");
+        image.setContentDescription(pages == 0 ? t("Pratinjau foto", "Photo preview") : t("Pratinjau halaman PDF", "PDF page preview"));
         if (drawable != null) image.setImageDrawable(drawable); else image.setImageBitmap(bitmap);
         if (drawable instanceof Animatable) {
             animation = (Animatable) drawable;
@@ -720,17 +753,17 @@ public final class PreviewActivity extends Activity {
 
         controls.removeAllViews();
         LinearLayout zoom = new LinearLayout(this);
-        addAction(zoom, "Perkecil", v -> image.zoomBy(.5f));
-        addAction(zoom, "Perbesar", v -> image.zoomBy(2f));
-        addAction(zoom, "Putar 90°", v -> image.rotate90());
+        addAction(zoom, t("Perkecil", "Zoom out"), v -> image.zoomBy(.5f));
+        addAction(zoom, t("Perbesar", "Zoom in"), v -> image.zoomBy(2f));
+        addAction(zoom, t("Putar 90°", "Rotate 90°"), v -> image.rotate90());
         addAction(zoom, "Reset", v -> image.resetView());
         controls.addView(zoom);
 
         if (pages > 0) {
             status.setText(description);
             LinearLayout nav = new LinearLayout(this);
-            addAction(nav, "Hal. Sebelumnya", v -> { pdfPage--; openDocument(); }).setEnabled(pdfPage > 0);
-            addAction(nav, "Hal. Berikutnya", v -> { pdfPage++; openDocument(); }).setEnabled(pdfPage + 1 < pages);
+            addAction(nav, t("Hal. Sebelumnya", "Prev Page"), v -> { pdfPage--; openDocument(); }).setEnabled(pdfPage > 0);
+            addAction(nav, t("Hal. Berikutnya", "Next Page"), v -> { pdfPage++; openDocument(); }).setEnabled(pdfPage + 1 < pages);
             controls.addView(nav);
         } else {
             status.setText(description);
@@ -741,7 +774,7 @@ public final class PreviewActivity extends Activity {
         stage.removeAllViews();
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(surface);
-        TextView text = label(content.isEmpty() ? "Berkas kosong" : content, 14, ink);
+        TextView text = label(content.isEmpty() ? t("Berkas kosong", "Empty file") : content, 14, ink);
         text.setTypeface(android.graphics.Typeface.MONOSPACE);
         text.setTextIsSelectable(true);
         text.setPadding(dp(18), dp(18), dp(18), dp(18));
@@ -754,111 +787,151 @@ public final class PreviewActivity extends Activity {
         stage.removeAllViews();
         controls.removeAllViews();
         prepared = false;
-        activeMediaPlayer = null;
         int request = ++loadId;
         boolean audio = kind.equals("audio");
         File target = file;
 
-        VideoView video = new VideoView(this);
-        player = video;
-        stage.addView(video, new FrameLayout.LayoutParams(audio ? 1 : -1, audio ? 1 : -1, Gravity.CENTER));
-
         if (!audio) {
+            videoSurface = new SurfaceView(this);
+            stage.addView(videoSurface, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
             videoPoster = new ImageView(this);
             videoPoster.setScaleType(ImageView.ScaleType.FIT_CENTER);
             stage.addView(videoPoster, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         } else {
+            videoSurface = null;
             videoPoster = null;
         }
 
-        status.setText("Memuat " + (audio ? "audio" : "video") + "...");
+        status.setText(audio ? t("Memuat audio...", "Loading audio...") : t("Memuat video...", "Loading video..."));
         seek = new SeekBar(this);
-        seek.setContentDescription("Posisi pemutaran");
+        seek.setContentDescription(t("Posisi pemutaran", "Playback position"));
         seek.setEnabled(false);
         controls.addView(seek);
 
         LinearLayout transport = new LinearLayout(this);
-        Button rewindBtn = addAction(transport, "-10 dtk", v -> seekDelta(-10_000));
+        Button rewindBtn = addAction(transport, t("-10 dtk", "-10s"), v -> seekDelta(-10_000));
         rewindBtn.setEnabled(false);
-        playBtn = addAction(transport, "Putar", v -> togglePlay());
+        playBtn = addAction(transport, t("Putar", "Play"), v -> togglePlay());
         playBtn.setEnabled(false);
-        Button forwardBtn = addAction(transport, "+10 dtk", v -> seekDelta(10_000));
+        Button forwardBtn = addAction(transport, t("+10 dtk", "+10s"), v -> seekDelta(10_000));
         forwardBtn.setEnabled(false);
-        muteBtn = addAction(transport, mutedAudio ? "Suara mati" : "Bisu", v -> toggleMute());
+        muteBtn = addAction(transport, mutedAudio ? t("Suara mati", "Muted") : t("Bisu", "Mute"), v -> toggleMute());
         muteBtn.setEnabled(false);
         controls.addView(transport);
 
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onStartTrackingTouch(SeekBar s) { seeking = true; }
-            public void onStopTrackingTouch(SeekBar s) { seeking = false; if (prepared) video.seekTo(s.getProgress()); }
+            public void onStopTrackingTouch(SeekBar s) {
+                seeking = false;
+                if (prepared && player != null) player.seekTo(s.getProgress());
+            }
             public void onProgressChanged(SeekBar s, int value, boolean user) {
-                if (user && prepared) {
-                    status.setText(clock(value) + " / " + clock(video.getDuration()));
-                    if (!seeking) video.seekTo(value);
+                if (user && prepared && player != null) {
+                    status.setText(clock(value) + " / " + clock(player.getDuration()));
+                    if (!seeking) player.seekTo(value);
                 }
             }
         });
 
         worker.execute(() -> loadMediaMetaAndPoster(request, target, audio));
 
-        video.setAudioFocusRequest(AudioManager.AUDIOFOCUS_GAIN);
-        video.setOnPreparedListener(mp -> {
-            if (player != video) return;
-            activeMediaPlayer = mp;
-            applyVolume();
-            prepared = true;
-            int duration = Math.max(0, video.getDuration());
-            seek.setMax(duration);
-            seek.setEnabled(duration > 0);
-            playBtn.setEnabled(true);
-            rewindBtn.setEnabled(duration > 0);
-            forwardBtn.setEnabled(duration > 0);
-            muteBtn.setEnabled(true);
+        AudioAttributes attrs = new AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(audio ? C.AUDIO_CONTENT_TYPE_MUSIC : C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build();
+        ExoPlayer exo = new ExoPlayer.Builder(this)
+            .setAudioAttributes(attrs, true)
+            .setHandleAudioBecomingNoisy(true)
+            .build();
+        player = exo;
+        if (videoSurface != null) exo.setVideoSurfaceView(videoSurface);
 
-            mp.setOnInfoListener((m, what, extra) -> {
-                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START && videoPoster != null) {
-                    videoPoster.setVisibility(View.GONE);
+        exo.addListener(new Player.Listener() {
+            @Override public void onVideoSizeChanged(VideoSize size) {
+                if (player != exo || size.width <= 0 || size.height <= 0) return;
+                videoW = size.width;
+                videoH = size.height;
+                videoRatio = size.pixelWidthHeightRatio > 0 ? size.pixelWidthHeightRatio : 1f;
+                fitVideoSurface();
+            }
+
+            @Override public void onRenderedFirstFrame() {
+                if (player == exo && videoPoster != null) videoPoster.setVisibility(View.GONE);
+            }
+
+            @Override public void onPlaybackStateChanged(int state) {
+                if (player != exo) return;
+                if (state == Player.STATE_READY) {
+                    boolean firstReady = !prepared;
+                    prepared = true;
+                    long duration = Math.max(0L, exo.getDuration());
+                    seek.setMax((int) Math.min(Integer.MAX_VALUE, duration));
+                    seek.setEnabled(duration > 0);
+                    playBtn.setEnabled(true);
+                    rewindBtn.setEnabled(duration > 0);
+                    forwardBtn.setEnabled(duration > 0);
+                    muteBtn.setEnabled(true);
+                    applyVolume();
+                    if (firstReady && position > 0 && duration > 0) {
+                        exo.seekTo(Math.min(position, duration));
+                    }
+                    if (autoStartPending) {
+                        autoStartPending = false;
+                        exo.setPlayWhenReady(true);
+                    }
+                    timer.removeCallbacks(tick);
+                    tick.run();
+                } else if (state == Player.STATE_ENDED) {
+                    position = 0;
+                    exo.setPlayWhenReady(false);
+                    exo.seekTo(0);
+                    playBtn.setText(t("Putar", "Play"));
+                    timer.removeCallbacks(tick);
+                    tick.run();
                 }
-                return false;
-            });
-            mp.setOnSeekCompleteListener(ignored -> {
-                if (player == video) { timer.removeCallbacks(tick); tick.run(); }
-            });
-            video.seekTo(Math.min(position, duration));
-            if (autoStartPending) {
-                autoStartPending = false;
-                if (videoPoster != null) videoPoster.setVisibility(View.GONE);
-                video.start();
-                playBtn.setText("Jeda");
             }
-            timer.removeCallbacks(tick);
-            tick.run();
-        });
 
-        video.setOnCompletionListener(mp -> {
-            if (player == video) {
-                position = 0;
-                video.seekTo(0);
-                playBtn.setText("Putar");
+            @Override public void onIsPlayingChanged(boolean isPlaying) {
+                if (player != exo) return;
+                playBtn.setText(isPlaying ? t("Jeda", "Pause") : t("Putar", "Play"));
+                if (isPlaying && videoPoster != null) videoPoster.setVisibility(View.GONE);
                 timer.removeCallbacks(tick);
-                tick.run();
+                if (isPlaying) timer.post(tick);
             }
-        });
 
-        video.setOnErrorListener((mp, what, extra) -> {
-            if (player == video) {
+            @Override public void onPlayerError(PlaybackException error) {
+                if (player != exo) return;
                 releasePlayer();
                 if (videoPoster != null && videoPoster.getDrawable() != null) {
                     videoPoster.setVisibility(View.VISIBLE);
                 }
                 controls.removeAllViews();
-                status.setText("Pemutar bawaan tidak mendukung codec ini. Buka dengan pemutar lain di bawah.");
+                status.setText(t(
+                    "Pemutar bawaan tidak mendukung codec berkas ini. Buka dengan pemutar lain di bawah.",
+                    "Built-in player cannot decode this codec. Open in another player below."));
             }
-            return true;
         });
 
-        // Uri.fromFile preserves '#', '%', and spaces safely without Uri.parse truncation.
-        video.setVideoURI(Uri.fromFile(file));
+        exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)));
+        exo.prepare();
+    }
+
+    private void fitVideoSurface() {
+        if (videoSurface == null || videoW <= 0 || videoH <= 0) return;
+        int sw = stage.getWidth(), sh = stage.getHeight();
+        if (sw <= 0 || sh <= 0) return;
+        float videoAspect = (videoW * videoRatio) / videoH;
+        float stageAspect = sw / (float) sh;
+        int w = sw, h = sh;
+        if (videoAspect > stageAspect) h = Math.max(1, Math.round(sw / videoAspect));
+        else w = Math.max(1, Math.round(sh * videoAspect));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoSurface.getLayoutParams();
+        if (lp.width != w || lp.height != h) {
+            lp.width = w;
+            lp.height = h;
+            lp.gravity = Gravity.CENTER;
+            videoSurface.setLayoutParams(lp);
+        }
     }
 
     private void loadMediaMetaAndPoster(int request, File target, boolean audio) {
@@ -890,7 +963,7 @@ public final class PreviewActivity extends Activity {
                 if (audio) {
                     buildAudioStageCard(finalPoster,
                         title != null && !title.trim().isEmpty() ? title.trim() : target.getName(),
-                        artist != null && !artist.trim().isEmpty() ? artist.trim() : "Audio lokal",
+                        artist != null && !artist.trim().isEmpty() ? artist.trim() : t("Audio lokal", "Local audio"),
                         infoLine);
                 } else if (videoPoster != null && finalPoster != null && (player == null || !player.isPlaying())) {
                     videoPoster.setImageBitmap(finalPoster);
@@ -898,7 +971,7 @@ public final class PreviewActivity extends Activity {
             });
         } catch (RuntimeException ignored) {
             if (audio) {
-                publish(request, () -> buildAudioStageCard(null, target.getName(), "Audio lokal", ""));
+                publish(request, () -> buildAudioStageCard(null, target.getName(), t("Audio lokal", "Local audio"), ""));
             }
         } finally {
             try { mmr.release(); } catch (IOException | RuntimeException ignored) { }
@@ -910,7 +983,7 @@ public final class PreviewActivity extends Activity {
         if (w != null && h != null) sb.append(w).append(" × ").append(h);
         if (durMs != null) {
             try {
-                int ms = Integer.parseInt(durMs);
+                long ms = Long.parseLong(durMs);
                 if (sb.length() > 0) sb.append(" · ");
                 sb.append(clock(ms));
             } catch (NumberFormatException ignored) { }
@@ -939,10 +1012,10 @@ public final class PreviewActivity extends Activity {
             cp.setMargins(0, 0, 0, dp(16));
             card.addView(cover, cp);
         }
-        TextView t = label(title, 18, Color.WHITE);
-        t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        t.setGravity(Gravity.CENTER);
-        card.addView(t);
+        TextView tv = label(title, 18, Color.WHITE);
+        tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        card.addView(tv);
         TextView a = label(artist, 14, 0xffd1dfd2);
         a.setGravity(Gravity.CENTER);
         a.setPadding(0, dp(4), 0, 0);
@@ -960,71 +1033,65 @@ public final class PreviewActivity extends Activity {
         if (!prepared || player == null) return;
         if (player.isPlaying()) {
             player.pause();
-            playBtn.setText("Putar");
         } else {
             if (videoPoster != null) videoPoster.setVisibility(View.GONE);
-            player.start();
-            playBtn.setText("Jeda");
+            player.play();
         }
-        timer.removeCallbacks(tick);
-        timer.postDelayed(tick, 200);
     }
 
-    private void seekDelta(int deltaMs) {
+    private void seekDelta(long deltaMs) {
         if (!prepared || player == null) return;
-        int dur = Math.max(0, player.getDuration());
-        int next = Math.max(0, Math.min(dur, player.getCurrentPosition() + deltaMs));
+        long dur = Math.max(0L, player.getDuration());
+        long next = Math.max(0L, Math.min(dur, player.getCurrentPosition() + deltaMs));
         player.seekTo(next);
-        seek.setProgress(next);
+        seek.setProgress((int) Math.min(Integer.MAX_VALUE, next));
         status.setText(clock(next) + " / " + clock(dur));
     }
 
     private void toggleMute() {
         mutedAudio = !mutedAudio;
         applyVolume();
-        if (muteBtn != null) muteBtn.setText(mutedAudio ? "Suara mati" : "Bisu");
+        if (muteBtn != null) muteBtn.setText(mutedAudio ? t("Suara mati", "Muted") : t("Bisu", "Mute"));
     }
 
     private void applyVolume() {
-        if (activeMediaPlayer == null) return;
-        float v = mutedAudio ? 0f : 1f;
-        try { activeMediaPlayer.setVolume(v, v); } catch (IllegalStateException ignored) { }
+        if (player == null) return;
+        player.setVolume(mutedAudio ? 0f : 1f);
     }
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (player == null || !prepared) return;
             if (!seeking) {
-                int current = player.getCurrentPosition();
-                if (seek.getProgress() != current) seek.setProgress(current);
-                String time = clock(current) + " / " + clock(player.getDuration());
+                long current = Math.max(0L, player.getCurrentPosition());
+                long dur = Math.max(0L, player.getDuration());
+                int progress = (int) Math.min(Integer.MAX_VALUE, current);
+                if (seek.getProgress() != progress) seek.setProgress(progress);
+                String time = clock(current) + " / " + clock(dur);
                 if (!time.contentEquals(status.getText())) status.setText(time);
-                String button = player.isPlaying() ? "Jeda" : "Putar";
-                if (!button.contentEquals(playBtn.getText())) playBtn.setText(button);
             }
             if (player.isPlaying()) timer.postDelayed(this, 400);
         }
     };
 
-    private static String clock(int ms) {
-        int s = Math.max(0, ms) / 1000;
-        int h = s / 3600;
-        int m = (s % 3600) / 60;
-        int sec = s % 60;
+    private static String clock(long ms) {
+        long s = Math.max(0L, ms) / 1000L;
+        long h = s / 3600L;
+        long m = (s % 3600L) / 60L;
+        long sec = s % 60L;
         return h > 0 ? String.format(Locale.ROOT, "%d:%02d:%02d", h, m, sec)
             : String.format(Locale.ROOT, "%d:%02d", m, sec);
     }
 
     private void releasePlayer() {
         timer.removeCallbacks(tick);
-        activeMediaPlayer = null;
         if (player != null) {
-            VideoView old = player;
+            ExoPlayer old = player;
             player = null;
-            if (prepared) position = old.getCurrentPosition();
+            if (prepared) position = Math.max(0L, old.getCurrentPosition());
             prepared = false;
             seeking = false;
-            old.stopPlayback();
+            old.release();
         }
     }
 
@@ -1033,54 +1100,69 @@ public final class PreviewActivity extends Activity {
         return mime != null ? mime : "application/octet-stream";
     }
 
+    private void copyPath() {
+        if (file == null) return;
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("path", file.getAbsolutePath()));
+            Toast.makeText(this, t("Jalur berkas disalin.", "File path copied."), Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void openElsewhere() {
-        if (!readable()) { error("Berkas berubah atau tidak dapat dibaca. Pindai ulang."); return; }
+        if (!readable()) {
+            error(t("Berkas berubah atau tidak dapat dibaca. Pindai ulang.", "File changed or unreadable. Rescan."));
+            return;
+        }
         try {
             Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".preview", file);
             Intent view = new Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, guessMime(ext))
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(view, "Buka berkas dengan"));
+            startActivity(Intent.createChooser(view, t("Buka berkas dengan", "Open file with")));
         } catch (ActivityNotFoundException | IllegalArgumentException | SecurityException e) {
-            Toast.makeText(this, "Aplikasi pembaca belum tersedia.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, t("Aplikasi pembaca belum tersedia.", "No viewer app available."), Toast.LENGTH_LONG).show();
         }
     }
 
     private void shareFile() {
-        if (!readable()) { error("Berkas berubah atau tidak dapat dibaca. Pindai ulang."); return; }
+        if (!readable()) {
+            error(t("Berkas berubah atau tidak dapat dibaca. Pindai ulang.", "File changed or unreadable. Rescan."));
+            return;
+        }
         try {
             Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".preview", file);
             Intent send = new Intent(Intent.ACTION_SEND)
                 .setType(guessMime(ext))
                 .putExtra(Intent.EXTRA_STREAM, uri)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(send, "Bagikan berkas"));
+            startActivity(Intent.createChooser(send, t("Bagikan berkas", "Share file")));
         } catch (ActivityNotFoundException | IllegalArgumentException | SecurityException e) {
-            Toast.makeText(this, "Tidak ada aplikasi untuk membagikan berkas.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, t("Tidak ada aplikasi untuk membagikan berkas.", "No sharing app available."), Toast.LENGTH_LONG).show();
         }
     }
 
     private void error(String reason) {
         stage.removeAllViews();
         controls.removeAllViews();
-        centered("Pratinjau tidak tersedia");
+        centered(t("Pratinjau tidak tersedia", "Preview unavailable"));
         status.setText(reason);
     }
 
     private void centered(String value) {
-        TextView t = label(value, 18, Color.WHITE);
-        t.setGravity(Gravity.CENTER);
-        t.setPadding(dp(20), dp(20), dp(20), dp(20));
-        stage.addView(t);
+        TextView tv = label(value, 18, Color.WHITE);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(20), dp(20), dp(20), dp(20));
+        stage.addView(tv);
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
     private TextView label(String value, int sp, int color) {
-        TextView t = new TextView(this);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setText(value);
-        return t;
+        TextView tv = new TextView(this);
+        tv.setTextSize(sp);
+        tv.setTextColor(color);
+        tv.setText(value);
+        return tv;
     }
     private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
 
@@ -1117,7 +1199,7 @@ public final class PreviewActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt("page", pdfPage);
-        out.putInt("position", prepared && player != null ? player.getCurrentPosition() : position);
+        out.putLong("position", prepared && player != null ? player.getCurrentPosition() : position);
         out.putBoolean("muted", mutedAudio);
     }
 

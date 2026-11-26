@@ -16,12 +16,14 @@ import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 
 final class DuplicateFinder {
-    final Map<Integer,Integer> groups = new LinkedHashMap<>();
+    final Map<Integer, Integer> groups = new LinkedHashMap<>();
     int groupCount, skipped;
     long extraBytes;
+    boolean computed;
 
     static DuplicateFinder find(FileIndex index, BooleanSupplier cancelled, IntConsumer progress) {
         DuplicateFinder result = new DuplicateFinder();
+        result.computed = true;
         MessageDigest sha;
         try { sha = MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
@@ -34,9 +36,10 @@ final class DuplicateFinder {
             int end = start + 1;
             while (end < index.entries.size() && index.entries.get(end).bytes == bytes) end++;
             if (end - start > 1 && bytes > 0) {
-                Map<String,List<Integer>> matches = new LinkedHashMap<>();
+                Map<String, List<Integer>> matches = new LinkedHashMap<>();
                 for (int id = start; id < end; id++) {
                     FileIndex.Entry file = index.entries.get(id);
+                    if (file.removed) continue;
                     try {
                         if (!index.unchanged(file)) throw new IOException();
                         sha.reset();
@@ -65,5 +68,25 @@ final class DuplicateFinder {
             start = end;
         }
         return result;
+    }
+
+    /** Drops removed files and regroups what is left, so a deletion never forces re-hashing. */
+    DuplicateFinder pruned(FileIndex index) {
+        DuplicateFinder out = new DuplicateFinder();
+        out.computed = computed;
+        out.skipped = skipped;
+        Map<Integer, List<Integer>> byGroup = new LinkedHashMap<>();
+        for (Map.Entry<Integer, Integer> entry : groups.entrySet()) {
+            int id = entry.getKey();
+            if (id < 0 || id >= index.entries.size() || index.entries.get(id).removed) continue;
+            byGroup.computeIfAbsent(entry.getValue(), k -> new ArrayList<>()).add(id);
+        }
+        for (List<Integer> ids : byGroup.values()) {
+            if (ids.size() < 2) continue;
+            out.groupCount++;
+            for (int id : ids) out.groups.put(id, out.groupCount);
+            out.extraBytes += index.entries.get(ids.get(0)).bytes * (ids.size() - 1L);
+        }
+        return out;
     }
 }

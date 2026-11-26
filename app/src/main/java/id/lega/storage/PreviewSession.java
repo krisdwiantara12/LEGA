@@ -67,11 +67,18 @@ final class PreviewSession {
     static synchronized FileIndex.Entry move(int revision, int delta) {
         if (!matches(revision)) return null;
         int next = activeCursor + delta;
-        if (next < 0 || next >= activeQueue.size()) return null;
-        activeCursor = next;
-        int id = activeQueue.get(activeCursor);
-        if (id < 0 || id >= activeIndex.entries.size()) return null;
-        return activeIndex.entries.get(id);
+        while (next >= 0 && next < activeQueue.size()) {
+            int id = activeQueue.get(next);
+            if (id >= 0 && id < activeIndex.entries.size()) {
+                FileIndex.Entry e = activeIndex.entries.get(id);
+                if (!e.removed) {
+                    activeCursor = next;
+                    return e;
+                }
+            }
+            next += delta >= 0 ? 1 : -1;
+        }
+        return null;
     }
 
     static synchronized int currentId(int revision) {
@@ -82,7 +89,8 @@ final class PreviewSession {
     static synchronized FileIndex.Entry currentEntry(int revision) {
         int id = currentId(revision);
         if (id < 0 || activeIndex == null || id >= activeIndex.entries.size()) return null;
-        return activeIndex.entries.get(id);
+        FileIndex.Entry e = activeIndex.entries.get(id);
+        return e.removed ? null : e;
     }
 
     static synchronized boolean isLocked(int revision, FileIndex.Entry entry) {
@@ -100,6 +108,7 @@ final class PreviewSession {
     static synchronized boolean toggleProtect(int revision, int id) {
         if (!matches(revision) || id < 0 || id >= activeIndex.entries.size()) return false;
         FileIndex.Entry e = activeIndex.entries.get(id);
+        if (e.removed) return false;
         boolean next = !protectedPaths.contains(e.relative);
         if (next) {
             protectedPaths.add(e.relative);
@@ -114,7 +123,7 @@ final class PreviewSession {
     static synchronized boolean toggleSelect(int revision, int id) {
         if (!matches(revision) || id < 0 || id >= activeIndex.entries.size()) return false;
         FileIndex.Entry e = activeIndex.entries.get(id);
-        if (protectedPaths.contains(e.relative)) return false;
+        if (e.removed || protectedPaths.contains(e.relative)) return false;
         boolean next = !selectedIds.contains(id);
         if (next) {
             if (selectedIds.size() >= 100) return false;

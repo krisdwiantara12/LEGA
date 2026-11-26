@@ -1,6 +1,14 @@
 plugins {
     id 'com.android.application'
 }
+
+// Kunci tanda tangan tetap. Berkasnya di-ignore Git dan harus dicadangkan di luar repo.
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
 android {
     namespace 'id.lega.storage'
     compileSdk 34
@@ -8,11 +16,32 @@ android {
         applicationId 'id.lega.storage'
         minSdk 30
         targetSdk 34
-        versionCode 3
-        versionName '1.2'
-        // Isi dengan "username/nama-repo" GitHub Anda sebelum merilis APK publik.
-        buildConfigField 'String', 'GITHUB_REPO', '""'
+        versionCode 4
+        versionName '1.3'
+        // Repositori GitHub resmi untuk pemeriksaan dan unduhan pembaruan otomatis.
+        buildConfigField 'String', 'GITHUB_REPO', '"krisdwiantara12/LEGA"'
         buildConfigField 'String', 'GITHUB_BRANCH', '"main"'
+    }
+    signingConfigs {
+        lega {
+            if (keystorePropsFile.exists()) {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            if (keystorePropsFile.exists()) signingConfig signingConfigs.lega
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (keystorePropsFile.exists()) signingConfig signingConfigs.lega
+        }
     }
     buildFeatures {
         buildConfig true
@@ -22,6 +51,9 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
 dependencies {
     implementation 'androidx.core:core:1.7.0'
+    implementation 'androidx.media3:media3-exoplayer:1.4.1'
 }
+
