@@ -28,6 +28,18 @@ final class Quarantine {
     private static final String DIR_NAME = ".LegaKarantina";
     private static final String PREF = "quarantine";
 
+    static final class RestoreResult {
+        final String path;
+        final int origId;
+        final String origRelative;
+
+        RestoreResult(String path, int origId, String origRelative) {
+            this.path = path;
+            this.origId = origId;
+            this.origRelative = origRelative;
+        }
+    }
+
     private final Context context;
     private final SecureRandom random = new SecureRandom();
 
@@ -39,7 +51,7 @@ final class Quarantine {
         return Environment.getExternalStorageDirectory().toPath().toRealPath();
     }
 
-    private static Path location() throws IOException { return root().resolve(DIR_NAME); }
+    static Path location() throws IOException { return root().resolve(DIR_NAME); }
 
     private static Path folder() throws IOException {
         Path dir = location();
@@ -56,9 +68,9 @@ final class Quarantine {
 
     private void save(JSONArray items) { prefs().edit().putString(PREF, items.toString()).commit(); }
 
-    synchronized boolean add(FileIndex index, FileIndex.Entry entry) {
+    synchronized String add(FileIndex index, FileIndex.Entry entry, int origId) {
         try {
-            if (entry.removed || !index.unchanged(entry)) return false;
+            if (entry.removed || !index.unchanged(entry)) return null;
             Path dir = folder();
             String ext = FileIndex.extension(entry.name);
             String key = System.currentTimeMillis() + "_" + Long.toHexString(random.nextLong() & Long.MAX_VALUE)
@@ -67,16 +79,38 @@ final class Quarantine {
             entry.removed = true;
             JSONArray items = load();
             items.put(json("key", key, "path", entry.relative, "name", entry.name, "kind", entry.kind,
-                "bytes", entry.bytes, "time", System.currentTimeMillis()));
+                "bytes", entry.bytes, "time", System.currentTimeMillis(),
+                "origId", origId, "modified", entry.modified));
             save(items);
-            return true;
+            return key;
         } catch (IOException | RuntimeException e) {
-            return false;
+            return null;
         }
     }
 
-    /** Returns the restored absolute path, or null when the item could not be moved back. */
-    synchronized String restore(String key) {
+    /** Resolves a safe file path inside .LegaKarantina for inspecting before restore or purge. */
+    synchronized JSONObject findItemForPreview(String key) {
+        if (key == null || key.isEmpty()) return null;
+        JSONArray items = load();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null || !key.equals(item.optString("key"))) continue;
+            try {
+                Path dir = location();
+                Path stored = dir.resolve(key).normalize();
+                if (stored.startsWith(dir) && Files.isRegularFile(stored, LinkOption.NOFOLLOW_LINKS)) {
+                    return json("key", key, "name", item.optString("name"),
+                        "origPath", item.optString("path"), "path", stored.toString(),
+                        "bytes", Files.size(stored), "modified", Files.getLastModifiedTime(stored).toMillis());
+                }
+            } catch (IOException | SecurityException ignored) { }
+            return null;
+        }
+        return null;
+    }
+
+    /** Returns details of the restored item, or null when the item could not be moved back. */
+    synchronized RestoreResult restoreItem(String key) {
         JSONArray items = load();
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
@@ -84,7 +118,9 @@ final class Quarantine {
             try {
                 Path base = root();
                 Path source = location().resolve(item.optString("key")).normalize();
-                Path target = base.resolve(item.optString("path")).normalize();
+                String rel = item.optString("path");
+                int origId = item.optInt("origId", -1);
+                Path target = base.resolve(rel).normalize();
                 if (!source.startsWith(location()) || !target.startsWith(base) || target.equals(base)) return null;
                 target = freeName(target);
                 Path parent = target.getParent();
@@ -92,7 +128,7 @@ final class Quarantine {
                 Files.move(source, target);
                 items.remove(i);
                 save(items);
-                return target.toString();
+                return new RestoreResult(target.toString(), origId, rel);
             } catch (IOException | RuntimeException e) {
                 return null;
             }
@@ -100,19 +136,24 @@ final class Quarantine {
         return null;
     }
 
-    synchronized List<String> restoreAll() {
+    synchronized List<RestoreResult> restoreMany(List<String> keys) {
+        List<RestoreResult> out = new ArrayList<>();
+        if (keys == null) return out;
+        for (String key : keys) {
+            RestoreResult r = restoreItem(key);
+            if (r != null) out.add(r);
+        }
+        return out;
+    }
+
+    synchronized List<RestoreResult> restoreAll() {
         List<String> keys = new ArrayList<>();
         JSONArray items = load();
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
             if (item != null) keys.add(item.optString("key"));
         }
-        List<String> restored = new ArrayList<>();
-        for (String key : keys) {
-            String path = restore(key);
-            if (path != null) restored.add(path);
-        }
-        return restored;
+        return restoreMany(keys);
     }
 
     synchronized boolean purge(String key) {

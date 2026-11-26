@@ -21,12 +21,13 @@
   ];
   let files = names.map(([path, size, kind, age], id) => ({
     id, path, folder: path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '',
-    name: path.split('/').pop(), bytes: size * MB, kind, modified: now - age * DAY, removed: false
+    name: path.split('/').pop(), bytes: size * MB, kind, modified: now - age * DAY, removed: false,
+    apkState: id === 4 ? 'same' : (kind === 'apk' ? 'not_installed' : '')
   }));
   let quarantine = [];
   let emptyFolders = ['Download/FolderKosong', 'Pictures/CacheLama'];
   let free = 28.4e9, revision = 0, full = false, working = false, dupTimer;
-  let theme = localStorage.getItem('lega-demo-theme') === 'dark' ? 'dark' : 'light';
+  let themeSetting = localStorage.getItem('lega-demo-theme') || 'light';
   let langSetting = localStorage.getItem('lega-demo-lang') || 'auto';
   let quarantineMode = localStorage.getItem('lega-demo-q') !== '0';
   let autoCheckUpdate = localStorage.getItem('lega-demo-autoupdate') !== '0';
@@ -41,6 +42,11 @@
   ];
   const emit = (type, data) => window.LegaEvent(type, data);
   const resolvedLang = () => (langSetting === 'id' || langSetting === 'en') ? langSetting : 'id';
+  const resolvedTheme = () => {
+    if (themeSetting === 'dark') return 'dark';
+    if (themeSetting === 'auto' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) return 'dark';
+    return 'light';
+  };
   const isJunk = f => f.bytes === 0 || /\.(tmp|temp|bak|old|part|crdownload|chk|exo|log)$/i.test(f.name);
   const folderBucket = rel => {
     const parts = rel.split('/');
@@ -61,7 +67,7 @@
   function device() {
     emit('device', {
       model: 'Perangkat contoh', androidVersion: '14', sdkInt: 34,
-      packageName: 'id.lega.storage', versionName: '1.3', versionCode: 4,
+      packageName: 'id.lega.storage', versionName: '1.4', versionCode: 5,
       access: true, usage: full, canInstall: true,
       lowSpace: free < 2e9 || free * 10 < 128e9,
       capacity: {free, total: 128e9}
@@ -69,7 +75,8 @@
   }
   function emitPrefs() {
     emit('prefs', {
-      theme, lang: resolvedLang(), langSetting, quarantineMode, autoCheckUpdate, lowSpaceAlert, notificationsAllowed: true
+      theme: resolvedTheme(), themeSetting, lang: resolvedLang(), langSetting,
+      quarantineMode, autoCheckUpdate, lowSpaceAlert, notificationsAllowed: true
     });
   }
   function emitQuarantine() {
@@ -79,15 +86,31 @@
   function updateConfig() {
     emit('updateConfig', {
       repo, branch, defaultRepo: 'krisdwiantara12/LEGA', configured: Boolean(repo),
-      lastCheck: 0, versionName: '1.3', versionCode: 4
+      lastCheck: 0, versionName: '1.4', versionCode: 5, hasPendingApk: false
     });
+  }
+  function recRows() {
+    const active = files.filter(f => !f.removed && !f.locked);
+    const out = [];
+    for (const f of active) {
+      if (f.kind === 'apk' && (f.apkState === 'same' || f.apkState === 'older_apk')) {
+        out.push({...f, reason: f.apkState === 'older_apk' ? 'apk_older' : 'apk_same'});
+      } else if (isJunk(f)) {
+        out.push({...f, reason: 'junk'});
+      } else if (f.group && f.id === 10) {
+        out.push({...f, reason: 'duplicate'});
+      }
+    }
+    return out;
   }
   function summary() {
     clearTimeout(dupTimer);
     const active = files.filter(f => !f.removed);
     active.forEach(f => { f.group = 0; });
     const apks = active.filter(f => f.kind === 'apk');
+    const apkRedundant = apks.filter(f => f.apkState === 'same' || f.apkState === 'older_apk');
     const junk = active.filter(isJunk);
+    const recs = recRows();
     const sum = rows => rows.reduce((a, f) => a + f.bytes, 0);
     const catMap = new Map(), folderMap = new Map();
     for (const f of active) {
@@ -104,7 +127,9 @@
     emit('summary', {
       revision: ++revision, time: Date.now(), count: active.length, bytes: sum(active),
       top: active.slice(0, 3), apks: apks.length, apkBytes: sum(apks),
+      apkRedundantCount: apkRedundant.length, apkRedundantBytes: sum(apkRedundant),
       junkCount: junk.length, junkBytes: sum(junk), emptyDirs: emptyFolders.length,
+      recCount: recs.length, recBytes: sum(recs),
       categories: [...catMap.values()].sort((a, b) => b.bytes - a.bytes),
       folders: [...folderMap.values()].sort((a, b) => b.bytes - a.bytes),
       shortcuts: {wa: sc('wa'), wa_sent: sc('wa_sent'), tg: sc('tg'), screenshot: sc('screenshot'), screenrec: sc('screenrec')},
@@ -122,6 +147,7 @@
       (p.scope !== 'locked' || f.locked) &&
       (p.scope !== 'duplicates' || f.group) &&
       (p.scope !== 'junk' || isJunk(f)) &&
+      (p.scope !== 'apk_installed' || (f.kind === 'apk' && (f.apkState === 'same' || f.apkState === 'older_apk'))) &&
       (!p.folder || (p.folder === '(root)' ? !f.folder : (f.folder === p.folder || f.folder.startsWith(p.folder + '/')))) &&
       f.path.toLowerCase().includes((p.query || '').toLowerCase())
     );
@@ -135,25 +161,31 @@
   }
   function loadApps() {
     const rows = apps.map(([name, pkg, version, code, data, cache]) => ({
-      name, pkg, version, full, code: code * MB, data: data * MB, cache: cache * MB,
+      name, pkg, version, full, code: code * MB, data: data * MB, cache: (full ? cache : 0) * MB,
       bytes: (code + (full ? data : 0)) * MB
     })).sort((a, b) => b.bytes - a.bytes);
     const totalBytes = rows.reduce((n, r) => n + r.bytes, 0);
-    emit('apps', {usage: full, rows, totalBytes});
+    const totalCacheBytes = rows.reduce((n, r) => n + r.cache, 0);
+    emit('apps', {usage: full, rows, totalBytes, totalCacheBytes});
   }
   window.LegaDemo = (command, p) => {
     switch (command) {
       case 'init':
-        device(); emitPrefs(); emit('theme', {theme}); emit('history', history);
+        device(); emitPrefs(); emit('theme', {theme: resolvedTheme(), themeSetting}); emit('history', history);
         emitQuarantine(); updateConfig(); loadApps();
         break;
       case 'setTheme':
-        theme = p.theme === 'dark' ? 'dark' : 'light';
-        localStorage.setItem('lega-demo-theme', theme);
-        emit('theme', {theme}); emitPrefs();
+        themeSetting = (p.theme === 'dark' || p.theme === 'auto') ? p.theme : 'light';
+        localStorage.setItem('lega-demo-theme', themeSetting);
+        emit('theme', {theme: resolvedTheme(), themeSetting}); emitPrefs();
         break;
       case 'setPrefs':
         if (p.lang !== undefined) { langSetting = p.lang; localStorage.setItem('lega-demo-lang', langSetting); }
+        if (p.theme !== undefined) {
+          themeSetting = (p.theme === 'dark' || p.theme === 'auto') ? p.theme : 'light';
+          localStorage.setItem('lega-demo-theme', themeSetting);
+          emit('theme', {theme: resolvedTheme(), themeSetting});
+        }
         if (p.quarantineMode !== undefined) { quarantineMode = Boolean(p.quarantineMode); localStorage.setItem('lega-demo-q', quarantineMode ? '1' : '0'); }
         if (p.autoCheckUpdate !== undefined) { autoCheckUpdate = Boolean(p.autoCheckUpdate); localStorage.setItem('lega-demo-autoupdate', autoCheckUpdate ? '1' : '0'); }
         if (p.lowSpaceAlert !== undefined) { lowSpaceAlert = Boolean(p.lowSpaceAlert); localStorage.setItem('lega-demo-lowspace', lowSpaceAlert ? '1' : '0'); }
@@ -163,6 +195,9 @@
         if (working) break;
         working = true; emit('scanning', {count: 0});
         setTimeout(() => { working = false; summary(); device(); }, 300);
+        break;
+      case 'recommendations':
+        emit('recommendations', {revision, rows: recRows()});
         break;
       case 'page': {
         const filtered = filterAndSort(p);
@@ -177,6 +212,12 @@
       case 'preview': {
         const f = files.find(x => x.id === p.id && !x.removed);
         if (f && p.revision === revision) window.LegaDemoPreview(f, p.queue || [f.id]);
+        break;
+      }
+      case 'previewQuarantine': {
+        const item = quarantine.find(x => x.key === p.key);
+        const orig = item ? files.find(f => f.id === item.id) : null;
+        if (orig) window.LegaDemoPreview(orig, [orig.id]);
         break;
       }
       case 'protect': {
@@ -211,19 +252,24 @@
       case 'emptyDirs': emit('emptyDirs', {revision, total: emptyFolders.length, dirs: emptyFolders}); break;
       case 'removeEmptyDirs': emptyFolders = []; emit('message', {text: 'Folder kosong contoh dihapus.'}); summary(); break;
       case 'quarantineList': emitQuarantine(); break;
+      case 'undoQuarantine':
       case 'restoreQuarantine': {
-        const item = quarantine.find(x => x.key === p.key);
-        if (item) {
-          quarantine = quarantine.filter(x => x.key !== p.key);
-          const orig = files.find(f => f.id === item.id);
-          if (orig) orig.removed = false;
-          summary(); emitQuarantine(); device();
+        const keys = p.keys || [p.key];
+        for (const k of keys) {
+          const item = quarantine.find(x => x.key === k);
+          if (item) {
+            const orig = files.find(f => f.id === item.id);
+            if (orig) orig.removed = false;
+          }
         }
+        quarantine = quarantine.filter(x => !keys.includes(x.key));
+        summary(); emitQuarantine(); device();
+        emit('refreshFiles', {revision});
         break;
       }
       case 'restoreAllQuarantine':
         quarantine.forEach(item => { const orig = files.find(f => f.id === item.id); if (orig) orig.removed = false; });
-        quarantine = []; summary(); emitQuarantine(); device();
+        quarantine = []; summary(); emitQuarantine(); device(); emit('refreshFiles', {revision});
         break;
       case 'purgeQuarantine':
         quarantine = quarantine.filter(x => x.key !== p.key);
@@ -243,12 +289,17 @@
         if (!chosen.length || chosen.some(f => f.locked)) break;
         window.LegaDemoConfirm(chosen, useQ => {
           const bytes = chosen.reduce((n, f) => n + f.bytes, 0);
+          const qKeys = [];
           chosen.forEach(f => {
             f.removed = true;
-            if (useQ) quarantine.unshift({key: 'q_' + f.id, id: f.id, name: f.name, path: f.path, kind: f.kind, bytes: f.bytes, time: Date.now(), daysLeft: 7});
+            if (useQ) {
+              const key = 'q_' + f.id;
+              qKeys.push(key);
+              quarantine.unshift({key, id: f.id, name: f.name, path: f.path, kind: f.kind, bytes: f.bytes, time: Date.now(), daysLeft: 7});
+            }
           });
           if (!useQ) free += bytes;
-          const result = {time: Date.now(), count: chosen.length, bytes, failed: 0, quarantined: useQ};
+          const result = {time: Date.now(), count: chosen.length, bytes, failed: 0, quarantined: useQ, qKeys};
           history.unshift(result);
           emit('history', history); emit('removed', {result, failedNames: []}); emitQuarantine(); summary(); device();
         });
@@ -265,11 +316,12 @@
       case 'checkUpdate':
         emit('updateStatus', {
           state: 'uptodate', source: 'Simulasi (' + branch + ')',
-          currentVersion: '1.3', latestVersion: '1.3',
-          releasedAt: '2026-11-26', checkedAt: Date.now(),
-          message: 'Anda sudah memakai versi terbaru (v1.3) pada simulasi browser.'
+          currentVersion: '1.4', latestVersion: '1.4',
+          releasedAt: '2026-11-27', checkedAt: Date.now(),
+          message: 'Anda sudah memakai versi terbaru (v1.4) pada simulasi browser.'
         });
         break;
+      case 'installPendingApk':
       case 'openUrl':
         emit('message', {text: 'Tautan GitHub dibuka pada perangkat Android.'});
         break;

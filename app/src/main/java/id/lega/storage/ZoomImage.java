@@ -8,11 +8,17 @@ import android.view.ScaleGestureDetector;
 import android.widget.ImageView;
 
 final class ZoomImage extends ImageView {
+    interface SwipeListener {
+        void onSwipePrev();
+        void onSwipeNext();
+    }
+
     private final Matrix transform = new Matrix();
     private final GestureDetector pan;
     private final ScaleGestureDetector pinch;
     private float zoom = 1, dx, dy;
     private int degrees;
+    private SwipeListener swipeListener;
 
     ZoomImage(Context context) {
         super(context);
@@ -31,9 +37,22 @@ final class ZoomImage extends ImageView {
                 if (!pinch.isInProgress()) { dx -= x; dy -= y; update(); }
                 return true;
             }
+            @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                if (swipeListener == null || zoom > 1.05f || e1 == null || e2 == null) return false;
+                float diffX = e2.getX() - e1.getX();
+                float diffY = e2.getY() - e1.getY();
+                if (Math.abs(diffX) > 120 && Math.abs(diffX) > Math.abs(diffY) * 1.4f && Math.abs(vx) > 350) {
+                    if (diffX > 0) swipeListener.onSwipePrev();
+                    else swipeListener.onSwipeNext();
+                    return true;
+                }
+                return false;
+            }
             @Override public boolean onSingleTapConfirmed(MotionEvent e) { return performClick(); }
         });
     }
+
+    void setSwipeListener(SwipeListener listener) { this.swipeListener = listener; }
 
     void zoomBy(float factor) { zoomAt(zoom * factor, getWidth() / 2f, getHeight() / 2f); }
 

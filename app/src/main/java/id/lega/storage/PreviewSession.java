@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Holds the active preview navigation queue and triage callbacks between MainActivity and PreviewActivity
@@ -14,6 +15,7 @@ final class PreviewSession {
     interface SyncListener {
         void onProtectChanged(int revision, int id, boolean locked);
         void onSelectChanged(int revision, int id, boolean selected);
+        void onRemoveFromPreview(int revision, int id, boolean useQuarantine, Consumer<Boolean> callback);
     }
 
     private static FileIndex activeIndex;
@@ -81,6 +83,19 @@ final class PreviewSession {
         return null;
     }
 
+    static synchronized boolean hasNeighbor(int revision, int delta) {
+        if (!matches(revision)) return false;
+        int next = activeCursor + delta;
+        while (next >= 0 && next < activeQueue.size()) {
+            int id = activeQueue.get(next);
+            if (id >= 0 && id < activeIndex.entries.size() && !activeIndex.entries.get(id).removed) {
+                return true;
+            }
+            next += delta >= 0 ? 1 : -1;
+        }
+        return false;
+    }
+
     static synchronized int currentId(int revision) {
         if (!matches(revision)) return -1;
         return activeQueue.get(activeCursor);
@@ -133,5 +148,18 @@ final class PreviewSession {
         }
         if (listener != null) listener.onSelectChanged(revision, id, next);
         return next;
+    }
+
+    static void requestRemove(int revision, int id, boolean useQuarantine, Consumer<Boolean> callback) {
+        SyncListener sync;
+        synchronized (PreviewSession.class) {
+            if (!matches(revision) || listener == null) {
+                if (callback != null) callback.accept(false);
+                return;
+            }
+            selectedIds.remove(id);
+            sync = listener;
+        }
+        sync.onRemoveFromPreview(revision, id, useQuarantine, callback);
     }
 }

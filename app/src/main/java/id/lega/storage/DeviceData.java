@@ -19,7 +19,9 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.text.NumberFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -38,14 +40,61 @@ final class DeviceData {
         return result;
     }
 
+    /** Formats decimal byte sizes consistently with the WebView UI and active app locale. */
+    static String formatBytes(Context context, long bytes) {
+        String[] units = {"B", "KB", "MB", "GB", "TB"};
+        double v = Math.max(0L, bytes);
+        int i = 0;
+        while (v >= 1000d && i < units.length - 1) {
+            v /= 1000d;
+            i++;
+        }
+        Locale loc = "en".equals(Lang.code(context)) ? Locale.US : new Locale("id", "ID");
+        NumberFormat nf = NumberFormat.getNumberInstance(loc);
+        nf.setMaximumFractionDigits(1);
+        return nf.format(v) + " " + units[i];
+    }
+
     static JSONObject capacity() {
         StatFs fs = new StatFs(Environment.getDataDirectory().getAbsolutePath());
         return json("total", fs.getTotalBytes(), "free", fs.getAvailableBytes());
     }
 
-    static JSONObject summary(FileIndex index, int revision, Set<String> protectedPaths) {
-        long bytes = 0, apkBytes = 0, junkBytes = 0;
-        int count = 0, apks = 0, junkCount = 0;
+    static Map<Integer, String> inspectApkStates(Context context, FileIndex index) {
+        if (context == null || index == null) return Collections.emptyMap();
+        PackageManager pm = context.getPackageManager();
+        Map<Integer, String> map = new HashMap<>();
+        for (int i = 0; i < index.entries.size(); i++) {
+            FileIndex.Entry e = index.entries.get(i);
+            if (e.removed || !"apk".equals(e.kind)) continue;
+            map.put(i, detectApkState(pm, e));
+        }
+        return map;
+    }
+
+    private static String detectApkState(PackageManager pm, FileIndex.Entry e) {
+        try {
+            PackageInfo archive = pm.getPackageArchiveInfo(e.path.toString(), 0);
+            if (archive == null || archive.packageName == null) return "invalid";
+            long apkVer = archive.getLongVersionCode();
+            try {
+                PackageInfo installed = pm.getPackageInfo(archive.packageName, 0);
+                long instVer = installed.getLongVersionCode();
+                if (instVer > apkVer) return "older_apk";
+                if (instVer == apkVer) return "same";
+                return "newer_apk";
+            } catch (PackageManager.NameNotFoundException notInstalled) {
+                return "not_installed";
+            }
+        } catch (RuntimeException ignored) {
+            return "invalid";
+        }
+    }
+
+    static JSONObject summary(FileIndex index, int revision, Set<String> protectedPaths,
+                              Map<Integer, String> apkStates, DuplicateFinder duplicates) {
+        long bytes = 0, apkBytes = 0, junkBytes = 0, apkRedundantBytes = 0;
+        int count = 0, apks = 0, junkCount = 0, apkRedundantCount = 0;
         int waCount = 0, waSentCount = 0, tgCount = 0, ssCount = 0, srCount = 0;
         long waBytes = 0, waSentBytes = 0, tgBytes = 0, ssBytes = 0, srBytes = 0;
         Map<String, long[]> catMap = new LinkedHashMap<>();
@@ -57,7 +106,15 @@ final class DeviceData {
             if (file.removed) continue;
             count++;
             bytes += file.bytes;
-            if (file.kind.equals("apk")) { apkBytes += file.bytes; apks++; }
+            if (file.kind.equals("apk")) {
+                apkBytes += file.bytes;
+                apks++;
+                String st = apkStates != null ? apkStates.getOrDefault(i, "") : "";
+                if ("same".equals(st) || "older_apk".equals(st)) {
+                    apkRedundantCount++;
+                    apkRedundantBytes += file.bytes;
+                }
+            }
             if (FileIndex.isTempJunk(file)) { junkBytes += file.bytes; junkCount++; }
 
             if ((file.sources & FileIndex.SRC_WHATSAPP) != 0) { waCount++; waBytes += file.bytes; }
@@ -76,7 +133,9 @@ final class DeviceData {
             fStats[1] += file.bytes;
 
             if (top.length() < 3) {
-                top.put(fileRow(i, file, protectedPaths, 0));
+                top.put(fileRow(i, file, protectedPaths,
+                    duplicates != null ? duplicates.groups.getOrDefault(i, 0) : 0,
+                    apkStates != null ? apkStates.getOrDefault(i, "") : ""));
             }
         }
 
@@ -103,15 +162,21 @@ final class DeviceData {
             "screenrec", json("count", srCount, "bytes", srBytes)
         );
 
+        JSONObject recSummary = recommendations(index, duplicates, protectedPaths, apkStates, revision, false);
+
         return json(
             "top", top,
             "count", count,
             "bytes", bytes,
             "apks", apks,
             "apkBytes", apkBytes,
+            "apkRedundantCount", apkRedundantCount,
+            "apkRedundantBytes", apkRedundantBytes,
             "junkCount", junkCount,
             "junkBytes", junkBytes,
             "emptyDirs", index.emptyDirs.size(),
+            "recCount", recSummary.optInt("total", 0),
+            "recBytes", recSummary.optLong("bytes", 0),
             "categories", categories,
             "folders", folders,
             "shortcuts", shortcuts,
@@ -119,6 +184,76 @@ final class DeviceData {
             "revision", revision,
             "time", System.currentTimeMillis()
         );
+    }
+
+    static JSONObject recommendations(FileIndex index, DuplicateFinder duplicates, Set<String> protectedPaths,
+                                      Map<Integer, String> apkStates, int revision, boolean includeRows) {
+        JSONArray rows = includeRows ? new JSONArray() : null;
+        int total = 0, junkCount = 0, apkCount = 0, dupCount = 0;
+        long totalBytes = 0;
+        if (index == null) {
+            return json("revision", revision, "total", 0, "bytes", 0L,
+                "junkCount", 0, "apkCount", 0, "dupCount", 0, "rows", new JSONArray());
+        }
+        Set<Integer> used = new HashSet<>();
+
+        // 1. Extra copies from verified duplicates (always keeping newest or protected copy).
+        if (duplicates != null && duplicates.computed && !duplicates.groups.isEmpty()) {
+            Map<Integer, List<Integer>> byGroup = new LinkedHashMap<>();
+            for (Map.Entry<Integer, Integer> e : duplicates.groups.entrySet()) {
+                int id = e.getKey();
+                if (id < 0 || id >= index.entries.size() || index.entries.get(id).removed) continue;
+                byGroup.computeIfAbsent(e.getValue(), k -> new ArrayList<>()).add(id);
+            }
+            for (List<Integer> ids : byGroup.values()) {
+                if (ids.size() < 2) continue;
+                int keeperId = pickKeeper(index, ids, protectedPaths, "newest");
+                for (int id : ids) {
+                    if (id == keeperId) continue;
+                    FileIndex.Entry e = index.entries.get(id);
+                    if (e.removed || protectedPaths.contains(e.relative) || !used.add(id)) continue;
+                    dupCount++;
+                    total++;
+                    totalBytes += e.bytes;
+                    if (includeRows && rows.length() < 100) {
+                        JSONObject row = fileRow(id, e, protectedPaths, duplicates.groups.getOrDefault(id, 0),
+                            apkStates != null ? apkStates.getOrDefault(id, "") : "");
+                        try { row.put("reason", "duplicate"); } catch (JSONException ignored) { }
+                        rows.put(row);
+                    }
+                }
+            }
+        }
+
+        // 2. Installed/older APK installers and temporary/0B junk.
+        for (int i = 0; i < index.entries.size(); i++) {
+            FileIndex.Entry e = index.entries.get(i);
+            if (e.removed || protectedPaths.contains(e.relative) || used.contains(i)) continue;
+            String st = apkStates != null ? apkStates.getOrDefault(i, "") : "";
+            String reason = null;
+            if ("apk".equals(e.kind) && ("same".equals(st) || "older_apk".equals(st))) {
+                reason = "older_apk".equals(st) ? "apk_older" : "apk_same";
+                apkCount++;
+            } else if (FileIndex.isTempJunk(e)) {
+                reason = "junk";
+                junkCount++;
+            }
+            if (reason != null) {
+                used.add(i);
+                total++;
+                totalBytes += e.bytes;
+                if (includeRows && rows.length() < 100) {
+                    JSONObject row = fileRow(i, e, protectedPaths,
+                        duplicates != null ? duplicates.groups.getOrDefault(i, 0) : 0, st);
+                    try { row.put("reason", reason); } catch (JSONException ignored) { }
+                    rows.put(row);
+                }
+            }
+        }
+
+        return json("revision", revision, "total", total, "bytes", totalBytes,
+            "junkCount", junkCount, "apkCount", apkCount, "dupCount", dupCount,
+            "rows", rows != null ? rows : new JSONArray());
     }
 
     static String folderBucket(String relative) {
@@ -135,14 +270,15 @@ final class DeviceData {
         return seg2;
     }
 
-    static JSONObject fileRow(int id, FileIndex.Entry file, Set<String> protectedPaths, int group) {
+    static JSONObject fileRow(int id, FileIndex.Entry file, Set<String> protectedPaths, int group, String apkState) {
         return json("id", id, "name", file.name, "path", file.relative,
             "kind", file.kind, "bytes", file.bytes, "modified", file.modified,
-            "locked", protectedPaths.contains(file.relative), "group", group);
+            "locked", protectedPaths.contains(file.relative), "group", group,
+            "apkState", apkState == null ? "" : apkState);
     }
 
     static List<Integer> queryMatchingIds(FileIndex index, JSONObject options, Set<String> protectedPaths,
-                                          DuplicateFinder duplicates) {
+                                          DuplicateFinder duplicates, Map<Integer, String> apkStates) {
         List<Integer> matched = new ArrayList<>();
         if (index == null) return matched;
 
@@ -169,6 +305,10 @@ final class DeviceData {
             if (sourceBit != 0 && (file.sources & sourceBit) == 0) continue;
             if (scope.equals("locked") && !protectedPaths.contains(file.relative)) continue;
             if (scope.equals("junk") && !FileIndex.isTempJunk(file)) continue;
+            if (scope.equals("apk_installed")) {
+                String st = apkStates != null ? apkStates.getOrDefault(i, "") : "";
+                if (!"apk".equals(file.kind) || (!"same".equals(st) && !"older_apk".equals(st))) continue;
+            }
             if (!kind.equals("all") && !kind.equals(file.kind)) continue;
             if (!folder.isEmpty()) {
                 if (folder.equals("(root)")) {
@@ -219,7 +359,7 @@ final class DeviceData {
     }
 
     static JSONObject filePage(FileIndex index, int revision, JSONObject options, Set<String> protectedPaths,
-                               DuplicateFinder duplicates, List<Integer> matched) {
+                               DuplicateFinder duplicates, Map<Integer, String> apkStates, List<Integer> matched) {
         int offset = Math.max(0, options.optInt("offset"));
         JSONArray rows = new JSONArray();
         if (index != null && matched != null) {
@@ -228,7 +368,8 @@ final class DeviceData {
                 int id = matched.get(pos);
                 FileIndex.Entry file = index.entries.get(id);
                 if (!file.removed) {
-                    rows.put(fileRow(id, file, protectedPaths, duplicates.groups.getOrDefault(id, 0)));
+                    rows.put(fileRow(id, file, protectedPaths, duplicates.groups.getOrDefault(id, 0),
+                        apkStates != null ? apkStates.getOrDefault(id, "") : ""));
                 }
             }
         }
@@ -237,7 +378,8 @@ final class DeviceData {
     }
 
     static JSONObject selectVisibleBatch(FileIndex index, int revision, List<Integer> matched,
-                                         Set<String> protectedPaths, DuplicateFinder duplicates) {
+                                         Set<String> protectedPaths, DuplicateFinder duplicates,
+                                         Map<Integer, String> apkStates) {
         JSONArray rows = new JSONArray();
         int totalSelectable = 0;
         if (index != null && matched != null) {
@@ -246,7 +388,8 @@ final class DeviceData {
                 if (file.removed || protectedPaths.contains(file.relative)) continue;
                 totalSelectable++;
                 if (rows.length() < 100) {
-                    rows.put(fileRow(id, file, protectedPaths, duplicates.groups.getOrDefault(id, 0)));
+                    rows.put(fileRow(id, file, protectedPaths, duplicates.groups.getOrDefault(id, 0),
+                        apkStates != null ? apkStates.getOrDefault(id, "") : ""));
                 }
             }
         }
@@ -278,7 +421,7 @@ final class DeviceData {
         int cap = Math.min(100, extras.size());
         for (int i = 0; i < cap; i++) {
             int id = extras.get(i);
-            rows.put(fileRow(id, index.entries.get(id), protectedPaths, duplicates.groups.getOrDefault(id, 0)));
+            rows.put(fileRow(id, index.entries.get(id), protectedPaths, duplicates.groups.getOrDefault(id, 0), ""));
         }
         return json("rows", rows, "totalExtras", extras.size(), "revision", revision);
     }
@@ -326,7 +469,7 @@ final class DeviceData {
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         Set<String> seen = new HashSet<>();
         List<JSONObject> rows = new ArrayList<>();
-        long totalBytes = 0;
+        long totalBytes = 0, totalCacheBytes = 0;
         for (ResolveInfo resolve : pm.queryIntentActivities(launcher, 0)) {
             ApplicationInfo app = resolve.activityInfo.applicationInfo;
             String pkg = app.packageName;
@@ -356,6 +499,7 @@ final class DeviceData {
 
             long rowBytes = code + data;
             totalBytes += rowBytes;
+            totalCacheBytes += cache;
             rows.add(json("name", app.loadLabel(pm).toString(), "pkg", pkg, "version", versionName,
                     "bytes", rowBytes, "code", code, "data", data, "cache", cache, "full", full));
         }
@@ -363,6 +507,6 @@ final class DeviceData {
             int cmp = Long.compare(b.optLong("bytes"), a.optLong("bytes"));
             return cmp != 0 ? cmp : a.optString("pkg").compareTo(b.optString("pkg"));
         });
-        return json("rows", new JSONArray(rows), "usage", usage, "totalBytes", totalBytes);
+        return json("rows", new JSONArray(rows), "usage", usage, "totalBytes", totalBytes, "totalCacheBytes", totalCacheBytes);
     }
 }

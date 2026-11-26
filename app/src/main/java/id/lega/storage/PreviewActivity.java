@@ -1,12 +1,15 @@
 package id.lega.storage;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -25,18 +28,24 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.Settings;
+import android.text.InputType;
 import android.text.TextUtils;
-import android.text.format.Formatter;
 import android.util.Xml;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
 import android.webkit.MimeTypeMap;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -85,23 +94,25 @@ public final class PreviewActivity extends Activity {
     private int paper, surface, ink, muted, darkStage, forest, lime, limeInk, danger, line;
 
     private File file;
+    private String customDisplayName;
     private long expectedBytes, expectedModified, position;
     private int revision = -1, fileId = -1;
     private String kind, ext;
 
+    private LinearLayout head, foot, controls, triageRow;
+    private View divider;
     private TextView titleView, subView, status;
-    private FrameLayout stage;
-    private LinearLayout controls, triageRow, navRow, utilityRow;
-    private Button protectBtn, selectBtn, prevBtn, nextBtn, openOtherBtn, copyPathBtn;
+    private FrameLayout stageWrap, stage;
+    private ImageButton exitFsBtn, prevBtn, nextBtn, playBtn, muteBtn;
+    private Button protectBtn, selectBtn, removeBtn;
 
     private ExoPlayer player;
     private SurfaceView videoSurface;
     private ImageView videoPoster;
     private SeekBar seek;
-    private Button playBtn, muteBtn;
     private int pdfPage, loadId, videoW, videoH;
     private float videoRatio = 1f;
-    private boolean prepared, seeking, started, mutedAudio, autoStartPending;
+    private boolean prepared, seeking, started, mutedAudio, autoStartPending, fullscreen;
     private Animatable animation;
 
     private String t(String id, String en) { return Lang.t(this, id, en); }
@@ -111,6 +122,7 @@ public final class PreviewActivity extends Activity {
         applyThemePalette();
 
         String path = getIntent().getStringExtra("path");
+        customDisplayName = getIntent().getStringExtra("displayName");
         expectedBytes = getIntent().getLongExtra("bytes", -1);
         expectedModified = getIntent().getLongExtra("modified", -1);
         revision = getIntent().getIntExtra("revision", -1);
@@ -120,16 +132,28 @@ public final class PreviewActivity extends Activity {
             position = saved.getLong("position");
             pdfPage = saved.getInt("page");
             mutedAudio = saved.getBoolean("muted");
+            fullscreen = saved.getBoolean("fullscreen");
         }
         if (path == null) { finish(); return; }
 
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         buildLayout();
-        bindFile(new File(path), expectedBytes, expectedModified, fileId, saved == null);
+        bindFile(new File(path), expectedBytes, expectedModified, fileId, saved == null, customDisplayName);
+        applyFullscreenUi();
+    }
+
+    private boolean isDarkTheme() {
+        String pref = getSharedPreferences("local", MODE_PRIVATE).getString("theme", "light");
+        if ("dark".equals(pref)) return true;
+        if ("auto".equals(pref)) {
+            int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+            return night == Configuration.UI_MODE_NIGHT_YES;
+        }
+        return false;
     }
 
     private void applyThemePalette() {
-        boolean darkTheme = "dark".equals(getSharedPreferences("local", MODE_PRIVATE).getString("theme", "light"));
+        boolean darkTheme = isDarkTheme();
         if (darkTheme) {
             paper = 0xff121a15;
             surface = 0xff19241d;
@@ -170,13 +194,14 @@ public final class PreviewActivity extends Activity {
         LinearLayout base = column();
         base.setBackgroundColor(paper);
 
-        LinearLayout head = new LinearLayout(this);
+        head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(8), dp(8), dp(10), dp(8));
+        head.setPadding(dp(8), dp(8), dp(8), dp(8));
         head.setBackgroundColor(paper);
         base.addView(head);
 
-        head.addView(pillButton(t("Kembali", "Back"), surface, ink, line, v -> finish()));
+        ImageButton backBtn = iconBtn(R.drawable.ic_v_back, t("Kembali", "Back"), surface, ink, line, v -> finish());
+        head.addView(backBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         LinearLayout titleBox = column();
         titleBox.setPadding(dp(10), 0, dp(8), 0);
@@ -191,67 +216,154 @@ public final class PreviewActivity extends Activity {
         titleBox.addView(subView);
         head.addView(titleBox, new LinearLayout.LayoutParams(0, -2, 1));
 
-        head.addView(pillButton(t("Bagikan", "Share"), surface, ink, line, v -> shareFile()));
+        ImageButton shareBtn = iconBtn(R.drawable.ic_v_share, t("Bagikan", "Share"), surface, ink, line, v -> shareFile());
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        sp.setMargins(0, 0, dp(6), 0);
+        head.addView(shareBtn, sp);
 
+        ImageButton fsBtn = iconBtn(R.drawable.ic_v_fullscreen, t("Layar penuh", "Fullscreen"), surface, ink, line, v -> toggleFullscreen());
+        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        fp.setMargins(0, 0, dp(6), 0);
+        head.addView(fsBtn, fp);
+
+        ImageButton moreBtn = iconBtn(R.drawable.ic_v_more, t("Opsi lain", "More options"), surface, ink, line, this::showOverflowMenu);
+        head.addView(moreBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        stageWrap = new FrameLayout(this);
         stage = new FrameLayout(this);
         stage.setBackgroundColor(darkStage);
         stage.addOnLayoutChangeListener((v, l, t0, r, b, ol, ot, or0, ob) -> fitVideoSurface());
-        base.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        attachStageGestures();
+        stageWrap.addView(stage, new FrameLayout.LayoutParams(-1, -1));
 
-        View divider = new View(this);
+        exitFsBtn = iconBtn(R.drawable.ic_v_fullscreen, t("Keluar layar penuh", "Exit fullscreen"),
+            0xcc19241d, Color.WHITE, 0x66ffffff, v -> toggleFullscreen());
+        FrameLayout.LayoutParams efp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
+        efp.setMargins(dp(12), dp(12), dp(12), dp(12));
+        exitFsBtn.setVisibility(View.GONE);
+        stageWrap.addView(exitFsBtn, efp);
+
+        base.addView(stageWrap, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        divider = new View(this);
         divider.setBackgroundColor(line);
         base.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
 
-        LinearLayout foot = column();
+        foot = column();
         foot.setBackgroundColor(surface);
-        foot.setPadding(dp(14), dp(10), dp(14), dp(12));
+        foot.setPadding(dp(12), dp(8), dp(12), dp(10));
         base.addView(foot);
 
         status = label(t("Membuka pratinjau...", "Opening preview..."), 13, muted);
-        status.setPadding(0, 0, 0, dp(6));
+        status.setPadding(dp(2), 0, dp(2), dp(4));
         foot.addView(status);
 
         controls = column();
         foot.addView(controls);
 
         triageRow = new LinearLayout(this);
-        triageRow.setPadding(0, dp(6), 0, 0);
-        protectBtn = pillButton(t("Lindungi", "Protect"), surface, ink, line, v -> onToggleProtect());
-        selectBtn = pillButton(t("Pilih hapus", "Select"), forest, Color.WHITE, 0, v -> onToggleSelect());
-        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, -2, 1);
-        half.setMargins(0, 0, dp(6), 0);
-        triageRow.addView(protectBtn, half);
-        triageRow.addView(selectBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        triageRow.setGravity(Gravity.CENTER_VERTICAL);
+        triageRow.setPadding(0, dp(8), 0, 0);
+
+        prevBtn = iconBtn(R.drawable.ic_v_prev, t("Sebelumnya", "Previous"), paper, ink, line, v -> stepQueue(-1));
+        protectBtn = iconLabelBtn(R.drawable.ic_v_shield, t("Lindungi", "Protect"), paper, ink, line, v -> onToggleProtect());
+        selectBtn = iconLabelBtn(R.drawable.ic_v_square, t("Tandai", "Select"), forest, Color.WHITE, 0, v -> onToggleSelect());
+        removeBtn = iconLabelBtn(R.drawable.ic_v_trash, t("Buang", "Trash"), paper, danger, danger, v -> confirmRemoveCurrent());
+        nextBtn = iconBtn(R.drawable.ic_v_next, t("Berikutnya", "Next"), paper, ink, line, v -> stepQueue(1));
+
+        LinearLayout.LayoutParams pPrev = new LinearLayout.LayoutParams(dp(44), dp(44));
+        pPrev.setMargins(0, 0, dp(4), 0);
+        triageRow.addView(prevBtn, pPrev);
+
+        LinearLayout.LayoutParams pMid = new LinearLayout.LayoutParams(0, dp(44), 1.12f);
+        pMid.setMargins(0, 0, dp(4), 0);
+        triageRow.addView(protectBtn, pMid);
+
+        LinearLayout.LayoutParams pSel = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        pSel.setMargins(0, 0, dp(4), 0);
+        triageRow.addView(selectBtn, pSel);
+
+        LinearLayout.LayoutParams pRem = new LinearLayout.LayoutParams(0, dp(44), 0.95f);
+        pRem.setMargins(0, 0, dp(4), 0);
+        triageRow.addView(removeBtn, pRem);
+
+        triageRow.addView(nextBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
         foot.addView(triageRow);
-
-        navRow = new LinearLayout(this);
-        navRow.setPadding(0, dp(6), 0, 0);
-        prevBtn = pillButton(t("Sebelumnya", "Previous"), surface, ink, line, v -> stepQueue(-1));
-        nextBtn = pillButton(t("Berikutnya", "Next"), surface, ink, line, v -> stepQueue(1));
-        LinearLayout.LayoutParams navHalf = new LinearLayout.LayoutParams(0, -2, 1);
-        navHalf.setMargins(0, 0, dp(6), 0);
-        navRow.addView(prevBtn, navHalf);
-        navRow.addView(nextBtn, new LinearLayout.LayoutParams(0, -2, 1));
-        foot.addView(navRow);
-
-        utilityRow = new LinearLayout(this);
-        utilityRow.setPadding(0, dp(6), 0, 0);
-        copyPathBtn = pillButton(t("Salin jalur", "Copy path"), paper, ink, line, v -> copyPath());
-        openOtherBtn = pillButton(t("Buka di app lain", "Open in other app"), paper, ink, line, v -> openElsewhere());
-        LinearLayout.LayoutParams utilHalf = new LinearLayout.LayoutParams(0, -2, 1);
-        utilHalf.setMargins(0, 0, dp(6), 0);
-        utilityRow.addView(copyPathBtn, utilHalf);
-        utilityRow.addView(openOtherBtn, new LinearLayout.LayoutParams(0, -2, 1));
-        foot.addView(utilityRow);
 
         setContentView(base);
     }
 
-    private void bindFile(File target, long bytes, long modified, int id, boolean allowAutoPlay) {
+    private void attachStageGestures() {
+        GestureDetector detector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+                toggleFullscreen();
+                return true;
+            }
+            @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                if (e1 == null || e2 == null || !PreviewSession.matches(revision)) return false;
+                float diffX = e2.getX() - e1.getX();
+                float diffY = e2.getY() - e1.getY();
+                if (Math.abs(diffX) > 120 && Math.abs(diffX) > Math.abs(diffY) * 1.4f && Math.abs(vx) > 350) {
+                    if (diffX > 0) stepQueue(-1);
+                    else stepQueue(1);
+                    return true;
+                }
+                return false;
+            }
+        });
+        stage.setOnTouchListener((v, ev) -> {
+            if ("video".equals(kind) || "audio".equals(kind)) {
+                return detector.onTouchEvent(ev);
+            }
+            return false;
+        });
+    }
+
+    private void toggleFullscreen() {
+        fullscreen = !fullscreen;
+        applyFullscreenUi();
+    }
+
+    private void applyFullscreenUi() {
+        int vis = fullscreen ? View.GONE : View.VISIBLE;
+        if (head != null) head.setVisibility(vis);
+        if (divider != null) divider.setVisibility(vis);
+        if (foot != null) foot.setVisibility(vis);
+        if (exitFsBtn != null) exitFsBtn.setVisibility(fullscreen ? View.VISIBLE : View.GONE);
+    }
+
+    private void showOverflowMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        menu.getMenu().add(0, 1, 0, t("Salin lokasi", "Copy path"));
+        if (!"apk".equals(kind)) {
+            menu.getMenu().add(0, 2, 1, t("Buka di app lain", "Open in other app"));
+        }
+        menu.getMenu().add(0, 3, 2, t("Info lokasi berkas", "File location info"));
+        menu.setOnMenuItemClickListener(item -> {
+            int id = item.getItemId();
+            if (id == 1) copyPath();
+            else if (id == 2) openElsewhere();
+            else if (id == 3 && file != null) {
+                new AlertDialog.Builder(this)
+                    .setTitle(customDisplayName != null ? customDisplayName : file.getName())
+                    .setMessage(t("Ukuran: ", "Size: ") + DeviceData.formatBytes(this, Math.max(0, expectedBytes))
+                        + "\n\n" + t("Lokasi:\n", "Location:\n") + file.getAbsolutePath())
+                    .setNegativeButton(t("Salin lokasi", "Copy path"), (d, w) -> copyPath())
+                    .setPositiveButton(t("Tutup", "Close"), null)
+                    .show();
+            }
+            return true;
+        });
+        menu.show();
+    }
+
+    private void bindFile(File target, long bytes, long modified, int id, boolean allowAutoPlay, String displayName) {
         releasePlayer();
         animation = null;
         loadId++;
         file = target;
+        customDisplayName = displayName;
         expectedBytes = bytes;
         expectedModified = modified;
         fileId = id;
@@ -262,11 +374,11 @@ public final class PreviewActivity extends Activity {
         videoRatio = 1f;
         autoStartPending = allowAutoPlay;
 
-        kind = FileIndex.category(file.getName());
-        ext = FileIndex.extension(file.getName());
+        String nameForType = displayName != null && !displayName.isEmpty() ? displayName : file.getName();
+        kind = FileIndex.category(nameForType);
+        ext = FileIndex.extension(nameForType);
 
-        titleView.setText(file.getName());
-        openOtherBtn.setVisibility(kind.equals("apk") ? View.GONE : View.VISIBLE);
+        titleView.setText(nameForType);
         updateTriageButtons();
         stage.removeAllViews();
         controls.removeAllViews();
@@ -279,34 +391,51 @@ public final class PreviewActivity extends Activity {
         triageRow.setVisibility(hasSession ? View.VISIBLE : View.GONE);
         int total = PreviewSession.count(revision);
         int cursor = PreviewSession.cursor(revision);
-        String sizeText = Formatter.formatShortFileSize(this, Math.max(0, expectedBytes));
+        String sizeText = DeviceData.formatBytes(this, Math.max(0, expectedBytes));
         if (hasSession && total > 1) {
             subView.setText((cursor + 1) + " / " + total + " · " + sizeText);
-            navRow.setVisibility(View.VISIBLE);
-            prevBtn.setEnabled(cursor > 0);
-            nextBtn.setEnabled(cursor + 1 < total);
         } else {
             subView.setText(sizeText + " · " + (ext.isEmpty() ? kind : ext.toUpperCase(Locale.ROOT)));
-            navRow.setVisibility(View.GONE);
         }
         if (!hasSession) return;
+
+        boolean hasPrev = PreviewSession.hasNeighbor(revision, -1);
+        boolean hasNext = PreviewSession.hasNeighbor(revision, 1);
+        prevBtn.setVisibility(total > 1 ? View.VISIBLE : View.GONE);
+        nextBtn.setVisibility(total > 1 ? View.VISIBLE : View.GONE);
+        prevBtn.setEnabled(hasPrev);
+        prevBtn.setAlpha(hasPrev ? 1f : 0.35f);
+        nextBtn.setEnabled(hasNext);
+        nextBtn.setAlpha(hasNext ? 1f : 0.35f);
 
         FileIndex.Entry entry = PreviewSession.currentEntry(revision);
         boolean locked = PreviewSession.isLocked(revision, entry);
         boolean selected = PreviewSession.isSelected(revision, fileId);
-        protectBtn.setText(locked ? t("Dilindungi", "Protected") : t("Lindungi", "Protect"));
-        styleButton(protectBtn, locked ? lime : surface, locked ? limeInk : ink, locked ? 0 : line);
+        protectBtn.setText(locked ? t("Aman", "Protected") : t("Lindungi", "Protect"));
+        styleBtn(protectBtn, locked ? lime : paper, locked ? limeInk : ink, locked ? 0 : line);
+        tintBtnDrawable(protectBtn, locked ? limeInk : ink);
 
         selectBtn.setEnabled(!locked);
+        removeBtn.setEnabled(!locked);
+        removeBtn.setAlpha(locked ? 0.38f : 1f);
+
+        boolean qMode = getSharedPreferences("local", MODE_PRIVATE).getBoolean("quarantineMode", true);
+        removeBtn.setText(qMode ? t("Buang", "Trash") : t("Hapus", "Delete"));
+        styleBtn(removeBtn, paper, danger, danger);
+        tintBtnDrawable(removeBtn, danger);
+
         if (locked) {
             selectBtn.setText(t("Terkunci", "Locked"));
-            styleButton(selectBtn, paper, muted, line);
+            styleBtn(selectBtn, paper, muted, line);
+            setBtnIcon(selectBtn, R.drawable.ic_v_shield, muted);
         } else if (selected) {
-            selectBtn.setText(t("Dipilih hapus", "Selected"));
-            styleButton(selectBtn, danger, Color.WHITE, 0);
+            selectBtn.setText(t("Ditandai", "Selected"));
+            styleBtn(selectBtn, forest, Color.WHITE, 0);
+            setBtnIcon(selectBtn, R.drawable.ic_v_check, Color.WHITE);
         } else {
-            selectBtn.setText(t("Pilih hapus", "Select"));
-            styleButton(selectBtn, forest, Color.WHITE, 0);
+            selectBtn.setText(t("Tandai", "Select"));
+            styleBtn(selectBtn, paper, ink, line);
+            setBtnIcon(selectBtn, R.drawable.ic_v_square, ink);
         }
     }
 
@@ -330,11 +459,71 @@ public final class PreviewActivity extends Activity {
         updateTriageButtons();
     }
 
+    private void confirmRemoveCurrent() {
+        if (!PreviewSession.matches(revision) || fileId < 0 || file == null) return;
+        FileIndex.Entry entry = PreviewSession.currentEntry(revision);
+        if (entry == null || PreviewSession.isLocked(revision, entry)) {
+            Toast.makeText(this, t("Berkas ini dilindungi.", "This file is protected."), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        boolean qMode = getSharedPreferences("local", MODE_PRIVATE).getBoolean("quarantineMode", true);
+        String sizeStr = DeviceData.formatBytes(this, Math.max(0, entry.bytes));
+        String title = qMode
+            ? t("Pindah berkas ini ke Karantina?", "Move this file to Quarantine?")
+            : t("Hapus berkas ini secara permanen?", "Permanently delete this file?");
+        String msg = t("Berkas yang akan diproses:\n\n", "File to be processed:\n\n")
+            + t("Nama: ", "Name: ") + entry.name + "\n"
+            + t("Ukuran: ", "Size: ") + sizeStr + "\n"
+            + t("Lokasi: ", "Location: ") + entry.relative + "\n\n"
+            + (qMode
+                ? t("Berkas disimpan aman 7 hari di .LegaKarantina dan dapat dipulihkan jika keliru.",
+                    "Held safely for 7 days in .LegaKarantina and can be restored anytime.")
+                : t("Tindakan ini menghapus berkas permanen dari penyimpanan.",
+                    "This removes the file permanently from storage."));
+
+        AlertDialog.Builder dlg = new AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(msg)
+            .setNegativeButton(t("Batal", "Cancel"), null);
+
+        if (qMode) {
+            dlg.setPositiveButton(t("Pindah ke karantina", "Move to quarantine"), (d, w) -> executeRemoveCurrent(true));
+            dlg.setNeutralButton(t("Hapus permanen", "Delete permanently"), (d, w) -> executeRemoveCurrent(false));
+        } else {
+            dlg.setPositiveButton(t("Hapus permanen", "Delete permanently"), (d, w) -> executeRemoveCurrent(false));
+        }
+        dlg.show();
+    }
+
+    private void executeRemoveCurrent(boolean useQuarantine) {
+        int curRev = revision;
+        int curId = fileId;
+        removeBtn.setEnabled(false);
+        PreviewSession.requestRemove(curRev, curId, useQuarantine, ok -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (!ok) {
+                removeBtn.setEnabled(true);
+                Toast.makeText(this, t("Gagal memproses berkas.", "Failed to process file."), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Toast.makeText(this,
+                useQuarantine ? t("Dipindahkan ke karantina 7 hari.", "Moved to 7-day quarantine.") : t("Berkas dihapus permanen.", "File deleted permanently."),
+                Toast.LENGTH_SHORT).show();
+            FileIndex.Entry next = PreviewSession.move(curRev, 1);
+            if (next == null) next = PreviewSession.move(curRev, -1);
+            if (next != null) {
+                bindFile(next.path.toFile(), next.bytes, next.modified, PreviewSession.currentId(curRev), true, null);
+            } else {
+                finish();
+            }
+        }));
+    }
+
     private void stepQueue(int delta) {
         FileIndex.Entry next = PreviewSession.move(revision, delta);
         if (next == null) return;
         int nextId = PreviewSession.currentId(revision);
-        bindFile(next.path.toFile(), next.bytes, next.modified, nextId, true);
+        bindFile(next.path.toFile(), next.bytes, next.modified, nextId, true, null);
     }
 
     private boolean readable() {
@@ -434,7 +623,7 @@ public final class PreviewActivity extends Activity {
         BitmapFactory.decodeFile(target.getAbsolutePath(), opts);
         StringBuilder sb = new StringBuilder();
         if (opts.outWidth > 0 && opts.outHeight > 0) {
-            sb.append(opts.outWidth).append(" × ").append(opts.outHeight).append(" px");
+            sb.append(opts.outWidth).append(" x ").append(opts.outHeight).append(" px");
         }
         try {
             ExifInterface exif = new ExifInterface(target.getAbsolutePath());
@@ -449,8 +638,8 @@ public final class PreviewActivity extends Activity {
                 sb.append(date.trim());
             }
         } catch (IOException | RuntimeException ignored) { }
-        return sb.length() > 0 ? sb.toString() : t("Cubit untuk memperbesar. Geser untuk melihat detail.",
-            "Pinch to zoom. Drag to pan.");
+        return sb.length() > 0 ? sb.toString() : t("Cubit untuk perbesar, ketuk layar untuk mode penuh.",
+            "Pinch to zoom, tap media for fullscreen.");
     }
 
     private void loadPdf(int request, File target, int pageNumber) throws IOException {
@@ -571,18 +760,58 @@ public final class PreviewActivity extends Activity {
         status.setText(t("Info paket APK siap diperiksa.", "APK package info ready."));
 
         controls.removeAllViews();
-        controls.addView(pillButton(t("Lihat isi berkas dalam arsip APK", "Inspect entries inside APK archive"),
-            paper, ink, line, v -> {
-                int req = ++loadId;
-                status.setText(t("Membaca entri arsip APK...", "Reading APK archive entries..."));
-                worker.execute(() -> {
+        LinearLayout row = new LinearLayout(this);
+        Button installBtn = iconLabelBtn(R.drawable.ic_v_install, t("Pasang APK", "Install APK"),
+            lime, limeInk, 0, v -> installLocalApk(target));
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        lp1.setMargins(0, dp(2), dp(6), 0);
+        row.addView(installBtn, lp1);
+
+        Button inspectBtn = pillButton(t("Isi arsip", "Archive entries"), paper, ink, line, v -> {
+            int req = ++loadId;
+            status.setText(t("Membaca entri arsip APK...", "Reading APK archive entries..."));
+            worker.execute(() -> {
+                try {
+                    loadZipEntries(req, target, t("Isi arsip APK", "APK archive entries"));
+                } catch (IOException e) {
+                    publish(req, () -> error(t("Gagal membaca isi arsip APK.", "Failed to read APK archive.")));
+                }
+            });
+        });
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        lp2.setMargins(0, dp(2), 0, 0);
+        row.addView(inspectBtn, lp2);
+        controls.addView(row);
+    }
+
+    private void installLocalApk(File target) {
+        if (!readable()) {
+            error(t("Berkas APK berubah atau akses dicabut.", "APK changed or inaccessible."));
+            return;
+        }
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                .setTitle(t("Izinkan pemasangan aplikasi?", "Allow installing apps?"))
+                .setMessage(t("Android memerlukan izin sumber tidak dikenal untuk memasang APK dari Lega.",
+                    "Android needs install-unknown-apps permission to install APKs from Lega."))
+                .setNegativeButton(t("Batal", "Cancel"), null)
+                .setPositiveButton(t("Buka pengaturan", "Open settings"), (d, w) -> {
                     try {
-                        loadZipEntries(req, target, t("Isi arsip APK", "APK archive entries"));
-                    } catch (IOException e) {
-                        publish(req, () -> error(t("Gagal membaca isi arsip APK.", "Failed to read APK archive.")));
-                    }
-                });
-            }));
+                        startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.fromParts("package", getPackageName(), null)));
+                    } catch (ActivityNotFoundException ignored) { }
+                }).show();
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".preview", target);
+            Intent install = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(install);
+        } catch (ActivityNotFoundException | SecurityException | IllegalArgumentException e) {
+            Toast.makeText(this, t("Pemasang paket Android tidak tersedia.", "Package installer unavailable."), Toast.LENGTH_LONG).show();
+        }
     }
 
     private void loadZipEntries(int request, File target, String heading) throws IOException {
@@ -599,7 +828,7 @@ public final class PreviewActivity extends Activity {
                 if (shown < 150) {
                     lines.append(entry.getName());
                     if (!entry.isDirectory() && entry.getSize() >= 0) {
-                        lines.append(" (").append(Formatter.formatShortFileSize(this, entry.getSize())).append(')');
+                        lines.append(" (").append(DeviceData.formatBytes(this, entry.getSize())).append(')');
                     }
                     lines.append('\n');
                     shown++;
@@ -607,7 +836,7 @@ public final class PreviewActivity extends Activity {
             }
         }
         String summary = heading + " · " + Math.min(150, total) + t(" dari ", " of ") + total + t(" entri (", " entries (")
-            + Formatter.formatShortFileSize(this, uncompressedTotal) + t(" tak terkompresi)", " uncompressed)");
+            + DeviceData.formatBytes(this, uncompressedTotal) + t(" tak terkompresi)", " uncompressed)");
         publish(request, () -> showText(lines.toString(), summary));
     }
 
@@ -705,13 +934,13 @@ public final class PreviewActivity extends Activity {
         heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         body.addView(heading);
         TextView note = label(t(
-            "Gunakan tombol Buka di app lain di bawah untuk memeriksa berkas ini di aplikasi khusus.",
-            "Use Open in other app below to inspect this file with a dedicated viewer."), 14, muted);
+            "Gunakan menu opsi di pojok kanan atas untuk membuka berkas ini di aplikasi khusus.",
+            "Use the top-right options menu to inspect this file in a dedicated viewer."), 14, muted);
         note.setPadding(0, dp(6), 0, dp(14));
         body.addView(note);
 
         addMetaLine(body, t("Nama berkas", "File name"), target.getName());
-        addMetaLine(body, t("Ukuran", "Size"), Formatter.formatFileSize(this, target.length()));
+        addMetaLine(body, t("Ukuran", "Size"), DeviceData.formatBytes(this, target.length()));
         addMetaLine(body, t("Tipe MIME", "MIME type"), mime);
         addMetaLine(body, t("Lokasi", "Path"), target.getAbsolutePath());
 
@@ -748,26 +977,70 @@ public final class PreviewActivity extends Activity {
             animation = (Animatable) drawable;
             if (started) animation.start();
         }
+        image.setOnClickListener(v -> toggleFullscreen());
+        image.setSwipeListener(new ZoomImage.SwipeListener() {
+            @Override public void onSwipePrev() { stepQueue(-1); }
+            @Override public void onSwipeNext() { stepQueue(1); }
+        });
         stage.addView(image);
         image.post(image::update);
 
         controls.removeAllViews();
-        LinearLayout zoom = new LinearLayout(this);
-        addAction(zoom, t("Perkecil", "Zoom out"), v -> image.zoomBy(.5f));
-        addAction(zoom, t("Perbesar", "Zoom in"), v -> image.zoomBy(2f));
-        addAction(zoom, t("Putar 90°", "Rotate 90°"), v -> image.rotate90());
-        addAction(zoom, "Reset", v -> image.resetView());
-        controls.addView(zoom);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        addIconControl(bar, R.drawable.ic_v_zoom_out, t("Perkecil", "Zoom out"), v -> image.zoomBy(.5f));
+        addIconControl(bar, R.drawable.ic_v_zoom_in, t("Perbesar", "Zoom in"), v -> image.zoomBy(2f));
+        addIconControl(bar, R.drawable.ic_v_forward, t("Putar 90 derajat", "Rotate 90 degrees"), v -> image.rotate90());
+        addIconControl(bar, R.drawable.ic_v_rewind, t("Atur ulang tampilan", "Reset view"), v -> image.resetView());
 
         if (pages > 0) {
             status.setText(description);
-            LinearLayout nav = new LinearLayout(this);
-            addAction(nav, t("Hal. Sebelumnya", "Prev Page"), v -> { pdfPage--; openDocument(); }).setEnabled(pdfPage > 0);
-            addAction(nav, t("Hal. Berikutnya", "Next Page"), v -> { pdfPage++; openDocument(); }).setEnabled(pdfPage + 1 < pages);
-            controls.addView(nav);
+            ImageButton prevP = iconBtn(R.drawable.ic_v_prev, t("Halaman sebelumnya", "Previous page"),
+                paper, ink, line, v -> { pdfPage--; openDocument(); });
+            prevP.setEnabled(pdfPage > 0);
+            prevP.setAlpha(pdfPage > 0 ? 1f : 0.35f);
+            LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(dp(44), dp(44));
+            pp.setMargins(dp(4), 0, dp(2), 0);
+            bar.addView(prevP, pp);
+
+            Button jumpBtn = pillButton((pdfPage + 1) + "/" + pages, paper, ink, line, v -> showPdfJumpDialog(pages));
+            jumpBtn.setMinimumWidth(dp(56));
+            LinearLayout.LayoutParams jp = new LinearLayout.LayoutParams(-2, dp(44));
+            jp.setMargins(dp(2), 0, dp(2), 0);
+            bar.addView(jumpBtn, jp);
+
+            ImageButton nextP = iconBtn(R.drawable.ic_v_next, t("Halaman berikutnya", "Next page"),
+                paper, ink, line, v -> { pdfPage++; openDocument(); });
+            nextP.setEnabled(pdfPage + 1 < pages);
+            nextP.setAlpha(pdfPage + 1 < pages ? 1f : 0.35f);
+            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(dp(44), dp(44));
+            np.setMargins(dp(2), 0, 0, 0);
+            bar.addView(nextP, np);
         } else {
             status.setText(description);
         }
+        controls.addView(bar);
+    }
+
+    private void showPdfJumpDialog(int totalPages) {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setHint("1 - " + totalPages);
+        input.setText(String.valueOf(pdfPage + 1));
+        input.setSelection(input.getText().length());
+        new AlertDialog.Builder(this)
+            .setTitle(t("Lompat ke halaman", "Jump to page"))
+            .setView(input)
+            .setNegativeButton(t("Batal", "Cancel"), null)
+            .setPositiveButton(t("Buka", "Open"), (d, w) -> {
+                try {
+                    int n = Integer.parseInt(input.getText().toString().trim());
+                    if (n >= 1 && n <= totalPages) {
+                        pdfPage = n - 1;
+                        openDocument();
+                    }
+                } catch (NumberFormatException ignored) { }
+            }).show();
     }
 
     private void showText(String content, String description) {
@@ -809,14 +1082,27 @@ public final class PreviewActivity extends Activity {
         controls.addView(seek);
 
         LinearLayout transport = new LinearLayout(this);
-        Button rewindBtn = addAction(transport, t("-10 dtk", "-10s"), v -> seekDelta(-10_000));
+        transport.setGravity(Gravity.CENTER_VERTICAL);
+        ImageButton rewindBtn = addIconControl(transport, R.drawable.ic_v_rewind, t("Mundur 10 detik", "Rewind 10s"), v -> seekDelta(-10_000));
         rewindBtn.setEnabled(false);
-        playBtn = addAction(transport, t("Putar", "Play"), v -> togglePlay());
+        rewindBtn.setAlpha(0.38f);
+
+        playBtn = iconBtn(R.drawable.ic_v_play, t("Putar", "Play"), forest, Color.WHITE, 0, v -> togglePlay());
         playBtn.setEnabled(false);
-        Button forwardBtn = addAction(transport, t("+10 dtk", "+10s"), v -> seekDelta(10_000));
+        playBtn.setAlpha(0.55f);
+        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(0, dp(44), 1.35f);
+        playLp.setMargins(dp(4), dp(2), dp(4), 0);
+        transport.addView(playBtn, playLp);
+
+        ImageButton forwardBtn = addIconControl(transport, R.drawable.ic_v_forward, t("Maju 10 detik", "Forward 10s"), v -> seekDelta(10_000));
         forwardBtn.setEnabled(false);
-        muteBtn = addAction(transport, mutedAudio ? t("Suara mati", "Muted") : t("Bisu", "Mute"), v -> toggleMute());
+        forwardBtn.setAlpha(0.38f);
+
+        muteBtn = addIconControl(transport, mutedAudio ? R.drawable.ic_v_mute : R.drawable.ic_v_volume,
+            mutedAudio ? t("Aktifkan suara", "Unmute") : t("Bisukan", "Mute"), v -> toggleMute());
         muteBtn.setEnabled(false);
+        muteBtn.setAlpha(0.38f);
+
         controls.addView(transport);
 
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -868,9 +1154,13 @@ public final class PreviewActivity extends Activity {
                     seek.setMax((int) Math.min(Integer.MAX_VALUE, duration));
                     seek.setEnabled(duration > 0);
                     playBtn.setEnabled(true);
+                    playBtn.setAlpha(1f);
                     rewindBtn.setEnabled(duration > 0);
+                    rewindBtn.setAlpha(duration > 0 ? 1f : 0.38f);
                     forwardBtn.setEnabled(duration > 0);
+                    forwardBtn.setAlpha(duration > 0 ? 1f : 0.38f);
                     muteBtn.setEnabled(true);
+                    muteBtn.setAlpha(1f);
                     applyVolume();
                     if (firstReady && position > 0 && duration > 0) {
                         exo.seekTo(Math.min(position, duration));
@@ -885,7 +1175,7 @@ public final class PreviewActivity extends Activity {
                     position = 0;
                     exo.setPlayWhenReady(false);
                     exo.seekTo(0);
-                    playBtn.setText(t("Putar", "Play"));
+                    updatePlayIcon(false);
                     timer.removeCallbacks(tick);
                     tick.run();
                 }
@@ -893,7 +1183,7 @@ public final class PreviewActivity extends Activity {
 
             @Override public void onIsPlayingChanged(boolean isPlaying) {
                 if (player != exo) return;
-                playBtn.setText(isPlaying ? t("Jeda", "Pause") : t("Putar", "Play"));
+                updatePlayIcon(isPlaying);
                 if (isPlaying && videoPoster != null) videoPoster.setVisibility(View.GONE);
                 timer.removeCallbacks(tick);
                 if (isPlaying) timer.post(tick);
@@ -907,13 +1197,20 @@ public final class PreviewActivity extends Activity {
                 }
                 controls.removeAllViews();
                 status.setText(t(
-                    "Pemutar bawaan tidak mendukung codec berkas ini. Buka dengan pemutar lain di bawah.",
-                    "Built-in player cannot decode this codec. Open in another player below."));
+                    "Pemutar bawaan tidak mendukung codec berkas ini. Buka lewat menu opsi di pojok kanan atas.",
+                    "Built-in player cannot decode this codec. Open via the top-right options menu."));
             }
         });
 
         exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)));
         exo.prepare();
+    }
+
+    private void updatePlayIcon(boolean isPlaying) {
+        if (playBtn == null) return;
+        playBtn.setImageResource(isPlaying ? R.drawable.ic_v_pause : R.drawable.ic_v_play);
+        playBtn.setImageTintList(ColorStateList.valueOf(Color.WHITE));
+        playBtn.setContentDescription(isPlaying ? t("Jeda", "Pause") : t("Putar", "Play"));
     }
 
     private void fitVideoSurface() {
@@ -980,7 +1277,7 @@ public final class PreviewActivity extends Activity {
 
     private String formatMediaSummary(String w, String h, String durMs, String bitrate) {
         StringBuilder sb = new StringBuilder();
-        if (w != null && h != null) sb.append(w).append(" × ").append(h);
+        if (w != null && h != null) sb.append(w).append(" x ").append(h);
         if (durMs != null) {
             try {
                 long ms = Long.parseLong(durMs);
@@ -1051,7 +1348,11 @@ public final class PreviewActivity extends Activity {
     private void toggleMute() {
         mutedAudio = !mutedAudio;
         applyVolume();
-        if (muteBtn != null) muteBtn.setText(mutedAudio ? t("Suara mati", "Muted") : t("Bisu", "Mute"));
+        if (muteBtn != null) {
+            muteBtn.setImageResource(mutedAudio ? R.drawable.ic_v_mute : R.drawable.ic_v_volume);
+            muteBtn.setImageTintList(ColorStateList.valueOf(mutedAudio ? danger : ink));
+            muteBtn.setContentDescription(mutedAudio ? t("Aktifkan suara", "Unmute") : t("Bisukan", "Mute"));
+        }
     }
 
     private void applyVolume() {
@@ -1105,7 +1406,7 @@ public final class PreviewActivity extends Activity {
         ClipboardManager cm = getSystemService(ClipboardManager.class);
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("path", file.getAbsolutePath()));
-            Toast.makeText(this, t("Jalur berkas disalin.", "File path copied."), Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, t("Lokasi berkas disalin.", "File path copied."), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1166,6 +1467,28 @@ public final class PreviewActivity extends Activity {
     }
     private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
 
+    private ImageButton iconBtn(int resId, String desc, int bg, int fg, int stroke, View.OnClickListener action) {
+        ImageButton b = new ImageButton(this);
+        b.setImageResource(resId);
+        b.setImageTintList(ColorStateList.valueOf(fg));
+        b.setContentDescription(desc);
+        b.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        b.setMinimumWidth(dp(44));
+        b.setMinimumHeight(dp(44));
+        b.setPadding(dp(10), dp(10), dp(10), dp(10));
+        styleBg(b, bg, stroke);
+        b.setOnClickListener(action);
+        return b;
+    }
+
+    private ImageButton addIconControl(LinearLayout row, int resId, String desc, View.OnClickListener action) {
+        ImageButton b = iconBtn(resId, desc, paper, ink, line, action);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(44), 1);
+        lp.setMargins(dp(3), dp(2), dp(3), 0);
+        row.addView(b, lp);
+        return b;
+    }
+
     private Button pillButton(String text, int bg, int fg, int stroke, View.OnClickListener action) {
         Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
         b.setText(text);
@@ -1173,27 +1496,51 @@ public final class PreviewActivity extends Activity {
         b.setTextSize(13);
         b.setMinHeight(dp(44));
         b.setMinimumHeight(dp(44));
-        b.setPadding(dp(12), dp(6), dp(12), dp(6));
-        styleButton(b, bg, fg, stroke);
+        b.setPadding(dp(10), dp(4), dp(10), dp(4));
+        styleBtn(b, bg, fg, stroke);
         b.setOnClickListener(action);
         return b;
     }
 
-    private void styleButton(Button b, int bg, int fg, int stroke) {
+    private Button iconLabelBtn(int iconRes, String text, int bg, int fg, int stroke, View.OnClickListener action) {
+        Button b = pillButton(text, bg, fg, stroke, action);
+        b.setTextSize(12);
+        b.setPadding(dp(6), dp(4), dp(6), dp(4));
+        b.setMaxLines(1);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        setBtnIcon(b, iconRes, fg);
+        b.setCompoundDrawablePadding(dp(3));
+        return b;
+    }
+
+    private void setBtnIcon(Button b, int iconRes, int tint) {
+        Drawable d = getDrawable(iconRes);
+        if (d != null) {
+            d = d.mutate();
+            d.setBounds(0, 0, dp(18), dp(18));
+            d.setTint(tint);
+            b.setCompoundDrawablesRelative(d, null, null, null);
+        }
+    }
+
+    private void tintBtnDrawable(Button b, int tint) {
+        Drawable[] drawables = b.getCompoundDrawablesRelative();
+        if (drawables[0] != null) {
+            drawables[0].mutate().setTint(tint);
+        }
+    }
+
+    private void styleBg(View v, int bg, int stroke) {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(bg);
         shape.setCornerRadius(dp(10));
         if (stroke != 0) shape.setStroke(dp(1), stroke);
-        b.setBackground(shape);
-        b.setTextColor(fg);
+        v.setBackground(shape);
     }
 
-    private Button addAction(LinearLayout row, String label, View.OnClickListener action) {
-        Button b = pillButton(label, paper, ink, line, action);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
-        lp.setMargins(dp(2), dp(4), dp(2), 0);
-        row.addView(b, lp);
-        return b;
+    private void styleBtn(Button b, int bg, int fg, int stroke) {
+        styleBg(b, bg, stroke);
+        b.setTextColor(fg);
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -1201,6 +1548,7 @@ public final class PreviewActivity extends Activity {
         out.putInt("page", pdfPage);
         out.putLong("position", prepared && player != null ? player.getCurrentPosition() : position);
         out.putBoolean("muted", mutedAudio);
+        out.putBoolean("fullscreen", fullscreen);
     }
 
     @Override protected void onPause() {

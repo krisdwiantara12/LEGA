@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$VersionName,
     [int]$VersionCode = 0,
-    [string[]]$Changelog = @("Pembaruan versi $VersionName.")
+    [string[]]$Changelog = @("Pembaruan versi $VersionName."),
+    [string[]]$ChangelogEn = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,6 +67,9 @@ $manifest = [ordered]@{
     sha256      = $sha256
     minSdk      = 30
     changelog   = $Changelog
+}
+if ($ChangelogEn -and $ChangelogEn.Count -gt 0) {
+    $manifest['changelogEn'] = $ChangelogEn
 }
 $manifestJson = ($manifest | ConvertTo-Json -Depth 4) + "`n"
 [System.IO.File]::WriteAllText((Join-Path $root 'update.json'), $manifestJson, $utf8NoBom)

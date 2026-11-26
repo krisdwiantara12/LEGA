@@ -5,6 +5,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.net.Uri;
 import android.os.Build;
 
@@ -25,6 +27,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
@@ -85,7 +88,8 @@ final class UpdateManager {
             "configured", !repo.isEmpty(),
             "lastCheck", prefs.getLong("lastUpdateCheck", 0),
             "versionName", currentVersionName(),
-            "versionCode", currentVersionCode()
+            "versionCode", currentVersionCode(),
+            "hasPendingApk", hasPendingApk()
         );
     }
 
@@ -174,6 +178,7 @@ final class UpdateManager {
             context.getSharedPreferences("local", Context.MODE_PRIVATE).edit().putLong("lastUpdateCheck", now).apply();
             result.put("checkedAt", now);
             result.put("silent", silent);
+            result.put("hasPendingApk", hasPendingApk());
             cb.onEvent("updateStatus", result);
         } catch (IOException | JSONException e) {
             if (!silent) {
@@ -206,7 +211,9 @@ final class UpdateManager {
         String sha256 = m.optString("sha256", "").trim().toLowerCase(Locale.ROOT);
         String releasedAt = m.optString("releasedAt", "").trim();
         int minSdk = m.optInt("minSdk", 30);
-        String changelog = extractChangelog(m.opt("changelog"));
+        String changelogId = extractChangelog(m.opt("changelog"));
+        String changelogEn = extractChangelog(m.opt("changelogEn"));
+        String changelog = "en".equals(Lang.code(context)) && !changelogEn.isEmpty() ? changelogEn : changelogId;
 
         return buildComparisonResult("update.json (" + branch + ")", remoteCode, remoteName, apkUrl,
             sha256, 0, releasedAt, minSdk, changelog, "https://github.com/" + repo);
@@ -327,6 +334,7 @@ final class UpdateManager {
             || h.equals("raw.githubusercontent.com")
             || h.equals("api.github.com")
             || h.equals("objects.githubusercontent.com")
+            || h.equals("media.githubusercontent.com")
             || h.equals("release-assets.githubusercontent.com")
             || h.equals("github-releases.githubusercontent.com");
     }
@@ -372,7 +380,7 @@ final class UpdateManager {
             byte[] buf = new byte[16 * 1024];
             long received = 0;
             long lastEmit = 0;
-            cb.onEvent("updateProgress", json("downloaded", 0L, "total", total, "percent", 0));
+            cb.onEvent("updateProgress", json("downloaded", 0L, "total", total, "percent", total > 0 ? 0 : -1));
 
             try (InputStream in = new BufferedInputStream(conn.getInputStream());
                  FileOutputStream out = new FileOutputStream(part)) {
@@ -389,7 +397,7 @@ final class UpdateManager {
                     received += n;
                     long now = System.currentTimeMillis();
                     if (now - lastEmit >= 160) {
-                        int pct = total > 0 ? (int) Math.min(99, (received * 100L) / total) : 0;
+                        int pct = total > 0 ? (int) Math.min(99, (received * 100L) / total) : -1;
                         cb.onEvent("updateProgress", json("downloaded", received, "total", total, "percent", pct));
                         lastEmit = now;
                     }
@@ -414,7 +422,8 @@ final class UpdateManager {
                 return;
             }
 
-            PackageInfo pkg = context.getPackageManager().getPackageArchiveInfo(dest.getAbsolutePath(), 0);
+            PackageManager pm = context.getPackageManager();
+            PackageInfo pkg = pm.getPackageArchiveInfo(dest.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
             if (pkg == null || !context.getPackageName().equals(pkg.packageName)) {
                 dest.delete();
                 cb.onEvent("updateStatus", json("state", "error",
@@ -429,10 +438,19 @@ final class UpdateManager {
                         "Downloaded APK version is older than the installed build.")));
                 return;
             }
+            if (!signaturesMatch(pm, context.getPackageName(), pkg)) {
+                dest.delete();
+                cb.onEvent("updateStatus", json("state", "error",
+                    "message", Lang.t(context,
+                        "Tanda tangan APK pembaruan berbeda dengan versi terpasang. Gunakan APK dengan keystore yang sama.",
+                        "Update APK signature differs from the installed build. Use an APK signed with the same key.")));
+                return;
+            }
 
             downloadedApk = dest;
             cb.onEvent("updateProgress", json("downloaded", received, "total", received, "percent", 100));
-            if (context.getPackageManager().canRequestPackageInstalls()) {
+            cb.onEvent("updateConfig", configJson());
+            if (pm.canRequestPackageInstalls()) {
                 cb.onEvent("updateReady", json("ready", true));
             } else {
                 cb.onEvent("needInstallPermission", json("ready", true));
@@ -446,8 +464,32 @@ final class UpdateManager {
         }
     }
 
+    private static boolean signaturesMatch(PackageManager pm, String packageName, PackageInfo downloaded) {
+        try {
+            PackageInfo installed = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES);
+            SigningInfo instInfo = installed.signingInfo;
+            SigningInfo dlInfo = downloaded.signingInfo;
+            if (instInfo == null || dlInfo == null) return true;
+            Signature[] instSigs = instInfo.getApkContentsSigners();
+            Signature[] dlSigs = dlInfo.getApkContentsSigners();
+            if (instSigs == null || dlSigs == null || instSigs.length == 0 || dlSigs.length == 0) return false;
+            return Arrays.equals(instSigs[0].toByteArray(), dlSigs[0].toByteArray());
+        } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+            return true;
+        }
+    }
+
     boolean hasPendingApk() {
-        return downloadedApk != null && downloadedApk.isFile();
+        if (downloadedApk != null && downloadedApk.isFile()) return true;
+        File cached = new File(new File(context.getCacheDir(), "updates"), "lega-update.apk");
+        if (cached.isFile()) {
+            PackageInfo pkg = context.getPackageManager().getPackageArchiveInfo(cached.getAbsolutePath(), 0);
+            if (pkg != null && context.getPackageName().equals(pkg.packageName) && pkg.getLongVersionCode() > currentVersionCode()) {
+                downloadedApk = cached;
+                return true;
+            }
+        }
+        return false;
     }
 
     Intent createInstallIntent() {

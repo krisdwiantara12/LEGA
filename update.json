@@ -1,15 +1,21 @@
 {
-    "versionCode":  4,
-    "versionName":  "1.3",
-    "releasedAt":  "2026-11-26",
-    "apkFile":  "Lega-v1.3.apk",
+    "versionCode":  5,
+    "versionName":  "1.4",
+    "releasedAt":  "2026-11-27",
+    "apkFile":  "Lega-v1.4.apk",
     "apkUrl":  "",
-    "sha256":  "1cb500a09e7220c240a6801fa67d9fb8de91603d51a5270da26881ee60af2503",
+    "sha256":  "e5a26256dfd4e8e4fd792a484b960d9c631c9b8eba0d2453c61dcb961679e4b5",
     "minSdk":  30,
     "changelog":  [
-                      "Karantina lokal (.LegaKarantina) 7 hari dengan tombol Pulihkan dan Kosongkan permanen.",
-                      "Pembaruan indeks dan daftar duplikat secara inkremental setelah menghapus berkas tanpa rescan penuh.",
-                      "Pintas cepat pembersihan (WhatsApp Media/Sent, Telegram, Screenshot, Rekaman Layar), proporsi ruang terpakai, dan tombol Pilih yang tampil (maks. 100).",
-                      "Pemutar video \u0026 audio memakai AndroidX Media3 ExoPlayer, tombol Salin lokasi, cek update otomatis 24 jam, pengingat ruang tipis, dukungan Bahasa Indonesia/English, dan kunci tanda tangan APK tetap."
-                  ]
+                      "Tampilan standar internasional berbasis ikon selaras, mode Daftar \u0026 Grid Galeri Foto/Video, serta kontrol Pratinjau Media3 yang ringkas.",
+                      "Anti asal hapus: Rekomendasi Pembersihan Aman dan penanda APK Sudah Terpasang menampilkan rincian nama, lokasi, ukuran, dan alasan sebelum konfirmasi.",
+                      "Pratinjau berkas dari dalam Karantina, tombol Urungkan barusan, pemulihan langsung ke daftar, serta konfirmasi hapus permanen per item.",
+                      "Opsi tema Otomatis (ikuti sistem), Pintas Cepat 2 kolom, total cache di tab Aplikasi, serta verifikasi sertifikat pada tombol update otomatis."
+                  ],
+    "changelogEn":  [
+                        "International icon-led UI with Gallery Grid/List switcher and compact fullscreen-capable Media3 Preview controls.",
+                        "Clear confirmation before every delete: Safe Cleanup Recommendations and Installed APK badges list exact filenames, paths, and reasons.",
+                        "Preview files inside Quarantine, 1-tap Undo, instant list restore, and per-item permanent delete confirmation.",
+                        "Auto system theme option, 2-column Quick Shortcuts, total app cache summary, and APK signature verification in the in-app updater."
+                    ]
 }
