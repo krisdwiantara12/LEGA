@@ -1,0 +1,15 @@
+{
+    "versionCode":  3,
+    "versionName":  "1.2",
+    "releasedAt":  "2026-11-26",
+    "apkFile":  "Lega-v1.2.apk",
+    "apkUrl":  "",
+    "sha256":  "eabee75af6d399a879771692a3692c3d2e7ff262e65f36c215c7aaf00108c0f8",
+    "minSdk":  30,
+    "changelog":  [
+                      "Pratinjau media terpadu untuk video, audio, foto (termasuk rotasi \u0026 info EXIF), PDF, info paket APK, dokumen DOCX/ODT/EPUB, dan berkas teks.",
+                      "Tindakan cepat di layar pratinjau: tombol Pilih Hapus, Lindungi, Bagikan, serta navigasi Sebelumnya/Berikutnya antarberkas.",
+                      "Rincian kategori penyimpanan, daftar folder paling boros, filter umur berkas, opsi urutkan, deteksi file sementara, dan pembersih folder kosong.",
+                      "Pemilihan otomatis salinan duplikat ekstra, ikon aplikasi terpasang asli, tema Terang dan Gelap, serta menu Tentang dengan pembaruan GitHub."
+                  ]
+}

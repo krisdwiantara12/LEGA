@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="id" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f6ef">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file:; media-src 'self' file:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Lega · Penyimpanan</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="icons.js"></script>
+  <script defer src="demo.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="top-inner">
+    <div class="brand"><span class="brand-mark" data-icon="layers"></span>Lega</div>
+    <div class="top-actions">
+      <div class="device"><span data-icon="phone" data-size="16"></span><span id="device-name">Perangkat Android</span></div>
+      <button class="icon-btn theme-btn" id="theme-toggle" type="button" aria-label="Aktifkan mode gelap" title="Ubah tema" data-action="toggleTheme"><span data-icon="moon" data-size="20"></span></button>
+    </div>
+  </div></header>
+  <main id="screen" tabindex="-1"></main>
+  <aside class="bottom"><div id="selection" hidden></div>
+    <nav aria-label="Navigasi utama" id="nav">
+      <button type="button" data-tab="home"><span data-icon="dashboard" data-size="20"></span>Ringkasan</button>
+      <button type="button" data-tab="files"><span data-icon="folder" data-size="20"></span>Berkas</button>
+      <button type="button" data-tab="apps"><span data-icon="apps" data-size="20"></span>Aplikasi</button>
+      <button type="button" data-tab="about"><span data-icon="info" data-size="20"></span>Tentang</button>
+    </nav>
+  </aside>
+  <div id="modal-wrap" hidden><section id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1"></section></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="announcer" class="sr" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

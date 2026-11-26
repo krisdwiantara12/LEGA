@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.application'
+}
+android {
+    namespace 'id.lega.storage'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'id.lega.storage'
+        minSdk 30
+        targetSdk 34
+        versionCode 3
+        versionName '1.2'
+        // Isi dengan "username/nama-repo" GitHub Anda sebelum merilis APK publik.
+        buildConfigField 'String', 'GITHUB_REPO', '""'
+        buildConfigField 'String', 'GITHUB_BRANCH', '"main"'
+    }
+    buildFeatures {
+        buildConfig true
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation 'androidx.core:core:1.7.0'
+}

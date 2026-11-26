@@ -1,0 +1,4 @@
+<paths>
+    <external-path name="berkas" path="." />
+    <cache-path name="updates" path="updates/" />
+</paths>
